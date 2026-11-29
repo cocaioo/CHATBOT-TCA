@@ -65,3 +65,18 @@ class SessaoUsuario(Base):
     )
     criada_em: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     expira_em: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class Arquivo(Base):
+    """Metadados de um PDF enviado (RF-002). O conteúdo fica em <diretorio_dados>/pdfs/<id>.pdf."""
+
+    __tablename__ = "arquivos"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    usuario_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("usuarios.id", ondelete="CASCADE"), index=True
+    )
+    # Nome enviado pelo cliente, só para exibição; nunca é usado como caminho no disco
+    nome: Mapped[str] = mapped_column(String(255))
+    tamanho_bytes: Mapped[int] = mapped_column(BigInteger)
+    enviado_em: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

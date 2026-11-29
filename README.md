@@ -293,11 +293,31 @@ login respondem `401`.
 As imagens ficam em `dados/imagens_perfil/` (configurável por `DIRETORIO_DADOS`), com nome gerado
 pelo servidor e tipo conferido pelo conteúdo do arquivo.
 
+### Arquivos PDF (RF-002)
+
+Todas as rotas exigem login; o arquivo de outro usuário responde `404`, como se não existisse.
+
+| Endpoint | Descrição |
+|---|---|
+| `POST /arquivos?nome=<nome>.pdf` | Envia um PDF de até 50 MB **direto no corpo** (não em multipart). No Swagger, use o botão de escolher arquivo. Devolve `id`, `nome`, `tamanho_bytes` e `enviado_em`. |
+| `GET /arquivos/{id}` | Dados de um PDF. |
+| `GET /arquivos/{id}/pdf` | Abre o PDF no navegador (ou baixa). |
+
+Respostas de erro do envio: `401` sem login (o arquivo não chega a ser lido), `413` acima de
+50 MB e `415` se o conteúdo não começar com `%PDF-` (renomear outro arquivo para `.pdf` não
+passa). O PDF fica em `dados/pdfs/<id>.pdf`; o nome enviado serve só para exibição.
+
+Por que no corpo e não em multipart: com multipart (`UploadFile`), o FastAPI recebe o arquivo
+inteiro antes de conferir o login. Com o PDF no corpo, a rota confere o login primeiro e depois
+lê o envio em pedaços, gravando direto no disco e parando assim que passa de 50 MB.
+
 ### Usando com `curl`
 
 O `curl` precisa guardar o cookie entre as chamadas:
 
 ```bash
+curl -b cookies.txt --data-binary @relatorio.pdf -H "Content-Type: application/pdf"   "https://13.58.162.232/arquivos?nome=relatorio.pdf"
+
 curl -c cookies.txt -b cookies.txt -N -X POST https://13.58.162.232/conversa/mensagens \
   -H "Content-Type: application/json" -d '{"pergunta": "Olá!"}'
 
@@ -375,8 +395,9 @@ O nginx barra abusos antes de a requisição chegar ao Python:
 1. Crie `/etc/nginx/conf.d/limites.conf` (arquivos dessa pasta valem para todos os sites):
 
    ```nginx
-   # Até 10 requisições por minuto por IP nas rotas de senha
+   # Até 10 requisições por minuto por IP nas rotas de senha e no upload de PDF
    limit_req_zone $binary_remote_addr zone=login:10m rate=10r/m;
+   limit_req_zone $binary_remote_addr zone=upload:10m rate=10r/m;
    limit_req_status 429;
    ```
 
@@ -394,9 +415,17 @@ O nginx barra abusos antes de a requisição chegar ao Python:
        limit_req zone=login burst=10 nodelay;
        proxy_pass http://127.0.0.1:8000;
    }
+
+   location = /arquivos {
+       client_max_body_size 51m;     # PDF de até 50 MB + folga
+       limit_req zone=upload burst=10 nodelay;
+       proxy_request_buffering off;  # repassa o envio na hora: a aplicação confere o login
+                                     # antes de o arquivo ser recebido
+       proxy_pass http://127.0.0.1:8000;
+   }
    ```
 
-   As linhas `proxy_set_header` não são herdadas de outro `location`: copie para esses dois
+   As linhas `proxy_set_header` não são herdadas de outro `location`: copie para esses
    blocos as mesmas que existem no `location /`.
 
 3. Teste a configuração e recarregue o nginx sem derrubar conexões:
@@ -406,8 +435,11 @@ O nginx barra abusos antes de a requisição chegar ao Python:
    ```
 
 O `burst=10` tolera várias pessoas atrás do mesmo IP (como a rede da UFPI) entrando ao mesmo
-tempo. Acima disso, o nginx responde `429`. Quando houver upload de PDF (RF-002), a rota dele
-recebe o próprio bloco com `client_max_body_size 51m`.
+tempo. Acima disso, o nginx responde `429`.
+
+Sem `proxy_request_buffering off`, o nginx guardaria o PDF inteiro (até 51 MB) no próprio disco
+antes de repassá-lo, inclusive de quem não está logado. Desligado, a aplicação recusa o envio
+sem login logo no início, sem que o arquivo seja recebido inteiro.
 
 ### Logs
 

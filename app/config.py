@@ -23,6 +23,7 @@ class Config(BaseSettings):
     # Arquivos enviados pelos usuários (imagens de perfil; depois, os PDFs)
     diretorio_dados: Path = Path("dados")
     imagem_perfil_max_bytes: int = 2 * 1024 * 1024
+    pdf_max_bytes: int = 50 * 1024 * 1024  # RF-002
 
     # Retenção: 1 hora sem atividade (seção 9, decisão 5)
     retencao_segundos: int = 3600
