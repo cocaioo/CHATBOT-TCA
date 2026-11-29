@@ -6,3 +6,6 @@ __pycache__/
 # Segredos: nunca versionar
 .env
 *.pem
+
+# Arquivos enviados pelos usuários
+dados/

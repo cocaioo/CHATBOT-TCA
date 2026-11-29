@@ -268,6 +268,27 @@ Respostas de erro:
 | `409` | Ainda há uma resposta em geração nesta conversa. Aguarde e envie de novo. |
 | `422` | Pergunta vazia ou com mais de 4000 caracteres. |
 
+### Autenticação e perfil (RF-001)
+
+A sessão de login fica no cookie `sessao_usuario` (`HttpOnly`, `Secure`, `SameSite=Lax`, válido
+por 7 dias), separado do cookie da conversa. O servidor guarda só o hash SHA-256 do token, e as
+senhas são guardadas com Argon2id. Rotas de perfil sem login respondem `401`.
+
+| Endpoint | Descrição |
+|---|---|
+| `POST /auth/registro` | Cadastra e já entra logado. Obrigatórios: `nome_completo`, `username`, `email`, `senha` (mín. 8). Opcional: `descricao`. `409` se username ou email já existir. |
+| `POST /auth/login` | `{"login": "<username ou email>", "senha": "..."}`. `401` com mensagem única para usuário inexistente ou senha errada. |
+| `POST /auth/logout` | Encerra a sessão no servidor e apaga o cookie. |
+| `GET /auth/eu` | Dados do usuário logado (nunca inclui a senha). |
+| `PATCH /usuarios/eu` | Edita `nome_completo`, `username`, `email` ou `descricao`; só os campos enviados mudam. |
+| `PUT /usuarios/eu/senha` | `{"senha_atual", "senha_nova"}`. Encerra as sessões dos outros dispositivos. |
+| `PUT /usuarios/eu/imagem` | Envia a imagem de perfil (campo `arquivo`, PNG, JPEG ou WebP, até 2 MB). |
+| `GET /usuarios/eu/imagem` | Baixa a imagem de perfil. `404` se não houver. |
+| `DELETE /usuarios/eu/imagem` | Remove a imagem de perfil. |
+
+As imagens ficam em `dados/imagens_perfil/` (configurável por `DIRETORIO_DADOS`), com nome gerado
+pelo servidor e tipo conferido pelo conteúdo do arquivo.
+
 ### Usando com `curl`
 
 O `curl` precisa guardar o cookie entre as chamadas:

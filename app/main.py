@@ -13,11 +13,17 @@ from .monitoramento import coletar_metricas, laco_instancia, laco_metricas
 from .models import Base
 from .retencao import laco_limpeza
 from .rotas import router
+from .rotas_auth import router_auth, router_usuarios
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 DESCRICAO = """
 Chatbot multiusuário com histórico persistente por conversa.
+
+**Autenticação:** `POST /auth/registro` cadastra e já entra logado; `POST /auth/login` aceita
+username ou email. A sessão de login fica no cookie `sessao_usuario` (`HttpOnly`, válido por
+7 dias), separado do cookie da conversa. Pelo Swagger, o navegador envia o cookie sozinho.
+`POST /auth/logout` encerra a sessão no servidor.
 
 **Sessão:** cada cliente tem uma única conversa, identificada por um cookie de sessão
 (`HttpOnly`, válido por 1 hora sem atividade). Pelo Swagger, o navegador guarda e envia o
@@ -53,6 +59,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Chatbot TCA", description=DESCRICAO, version="0.1.0", lifespan=lifespan)
+app.include_router(router_auth)
+app.include_router(router_usuarios)
 app.include_router(router)
 
 

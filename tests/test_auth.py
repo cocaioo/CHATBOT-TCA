@@ -1,0 +1,243 @@
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import func, select, update
+
+from app.auth import remover_sessoes_expiradas
+from app.config import config
+from app.db import SessionLocal
+from app.models import SessaoUsuario, Usuario
+
+COOKIE = config.cookie_auth_nome
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+
+
+def dados(**extra):
+    return {
+        "nome_completo": "Ana Souza",
+        "username": "ana",
+        "email": "ana@exemplo.com",
+        "senha": "senha-forte-123",
+        **extra,
+    }
+
+
+async def registrar(cliente, **extra):
+    return await cliente.post("/auth/registro", json=dados(**extra))
+
+
+async def contar_sessoes() -> int:
+    async with SessionLocal() as db:
+        return await db.scalar(select(func.count()).select_from(SessaoUsuario))
+
+
+# --- Registro ---
+
+
+async def test_registro_cria_usuario_e_ja_entra_logado(cliente):
+    r = await registrar(cliente, descricao="Estudante")
+    assert r.status_code == 201
+    corpo = r.json()
+    assert corpo["nome_completo"] == "Ana Souza" and corpo["username"] == "ana"
+    assert corpo["email"] == "ana@exemplo.com" and corpo["descricao"] == "Estudante"
+    assert corpo["imagem_perfil_url"] is None and corpo["criado_em"]
+    assert "senha" not in corpo and "senha_hash" not in corpo
+
+    set_cookie = r.headers["set-cookie"].lower()
+    for atributo in ("httponly", "secure", "samesite=lax", f"max-age={config.sessao_usuario_segundos}"):
+        assert atributo in set_cookie
+    assert (await cliente.get("/auth/eu")).json() == corpo
+
+
+async def test_senha_guardada_como_hash_argon2(cliente):
+    await registrar(cliente)
+    async with SessionLocal() as db:
+        usuario = await db.scalar(select(Usuario))
+        sessao = await db.scalar(select(SessaoUsuario))
+    assert usuario.senha_hash.startswith("$argon2id$") and "senha-forte-123" not in usuario.senha_hash
+    # O banco guarda só o hash do token, nunca o valor do cookie.
+    assert sessao.token_hash != cliente.cookies[COOKIE] and len(sessao.token_hash) == 64
+
+
+async def test_campos_opcionais_podem_faltar(cliente):
+    r = await registrar(cliente)
+    assert r.status_code == 201 and r.json()["descricao"] is None
+
+
+async def test_username_e_email_sao_normalizados(cliente):
+    r = await registrar(cliente, username="  Ana.Souza ", email="Ana@Exemplo.COM")
+    assert r.json()["username"] == "ana.souza" and r.json()["email"] == "ana@exemplo.com"
+
+
+async def test_username_ou_email_repetido_retorna_409(novo_cliente):
+    await registrar(novo_cliente())
+    mesmo_username = await registrar(novo_cliente(), username="ANA", email="outra@exemplo.com")
+    mesmo_email = await registrar(novo_cliente(), username="outra", email="ANA@exemplo.com")
+    assert mesmo_username.status_code == 409 and "username" in mesmo_username.json()["detail"]
+    assert mesmo_email.status_code == 409 and "email" in mesmo_email.json()["detail"]
+
+
+async def test_registro_valida_campos(cliente):
+    invalidos = [
+        {"senha": "curta"},
+        {"email": "nao-e-email"},
+        {"username": "a"},
+        {"username": "com espaço"},
+        {"nome_completo": " "},
+        {"descricao": "x" * 501},
+    ]
+    for campo in invalidos:
+        assert (await registrar(cliente, **campo)).status_code == 422, campo
+    for obrigatorio in ("nome_completo", "username", "email", "senha"):
+        corpo = dados()
+        del corpo[obrigatorio]
+        assert (await cliente.post("/auth/registro", json=corpo)).status_code == 422, obrigatorio
+    assert await contar_sessoes() == 0
+
+
+# --- Login e logout ---
+
+
+async def test_login_por_username_e_por_email(novo_cliente):
+    await registrar(novo_cliente())
+    for login in ("ana", "ANA", "ana@exemplo.com", "Ana@Exemplo.com"):
+        cliente = novo_cliente()
+        r = await cliente.post("/auth/login", json={"login": login, "senha": "senha-forte-123"})
+        assert r.status_code == 200 and r.json()["username"] == "ana", login
+        assert (await cliente.get("/auth/eu")).status_code == 200
+
+
+async def test_login_invalido_nao_revela_o_motivo(novo_cliente):
+    await registrar(novo_cliente())
+    cliente = novo_cliente()
+    senha_errada = await cliente.post("/auth/login", json={"login": "ana", "senha": "errada-123"})
+    inexistente = await cliente.post("/auth/login", json={"login": "bruno", "senha": "errada-123"})
+    assert senha_errada.status_code == inexistente.status_code == 401
+    assert senha_errada.json() == inexistente.json()
+    assert COOKIE not in cliente.cookies
+
+
+async def test_rotas_protegidas_exigem_login(cliente):
+    assert (await cliente.get("/auth/eu")).status_code == 401
+    assert (await cliente.patch("/usuarios/eu", json={"descricao": "x"})).status_code == 401
+    assert (await cliente.get("/usuarios/eu/imagem")).status_code == 401
+    cliente.cookies.set(COOKIE, "token-inventado", domain="teste.local")
+    assert (await cliente.get("/auth/eu")).status_code == 401
+
+
+async def test_logout_invalida_a_sessao_no_servidor(cliente):
+    await registrar(cliente)
+    token = cliente.cookies[COOKIE]
+    r = await cliente.post("/auth/logout")
+    assert r.status_code == 204 and COOKIE not in cliente.cookies
+    assert await contar_sessoes() == 0
+    # Reapresentar o token antigo não funciona mais.
+    cliente.cookies.set(COOKIE, token, domain="teste.local")
+    assert (await cliente.get("/auth/eu")).status_code == 401
+
+
+async def test_sessao_expirada_e_recusada_e_removida(cliente):
+    await registrar(cliente)
+    async with SessionLocal() as db:
+        await db.execute(update(SessaoUsuario).values(expira_em=datetime.now(UTC) - timedelta(seconds=1)))
+        await db.commit()
+    assert (await cliente.get("/auth/eu")).status_code == 401
+    async with SessionLocal() as db:
+        assert await remover_sessoes_expiradas(db) == 1
+    assert await contar_sessoes() == 0
+
+
+async def test_usuarios_ficam_isolados(novo_cliente):
+    ana, bruno = novo_cliente(), novo_cliente()
+    await registrar(ana)
+    await registrar(bruno, username="bruno", email="bruno@exemplo.com", nome_completo="Bruno Lima")
+    assert (await ana.get("/auth/eu")).json()["username"] == "ana"
+    assert (await bruno.get("/auth/eu")).json()["username"] == "bruno"
+
+
+# --- Perfil ---
+
+
+async def test_editar_perfil_altera_so_os_campos_enviados(cliente):
+    await registrar(cliente, descricao="Antiga")
+    r = await cliente.patch("/usuarios/eu", json={"nome_completo": "Ana S. Lima", "email": "NOVO@exemplo.com"})
+    assert r.status_code == 200
+    assert r.json()["nome_completo"] == "Ana S. Lima" and r.json()["email"] == "novo@exemplo.com"
+    assert r.json()["descricao"] == "Antiga" and r.json()["username"] == "ana"
+
+    r = await cliente.patch("/usuarios/eu", json={"descricao": None})
+    assert r.json()["descricao"] is None
+    assert (await cliente.get("/auth/eu")).json() == r.json()
+
+
+async def test_editar_perfil_valida_e_respeita_unicidade(novo_cliente):
+    ana, bruno = novo_cliente(), novo_cliente()
+    await registrar(ana)
+    await registrar(bruno, username="bruno", email="bruno@exemplo.com")
+    assert (await bruno.patch("/usuarios/eu", json={"username": "ana"})).status_code == 409
+    assert (await bruno.patch("/usuarios/eu", json={"email": "ana@exemplo.com"})).status_code == 409
+    assert (await bruno.patch("/usuarios/eu", json={"nome_completo": None})).status_code == 422
+    # Reenviar o próprio username não é conflito.
+    assert (await ana.patch("/usuarios/eu", json={"username": "ana"})).status_code == 200
+
+
+async def test_trocar_senha_derruba_outras_sessoes(novo_cliente):
+    computador, celular = novo_cliente(), novo_cliente()
+    await registrar(computador)
+    await celular.post("/auth/login", json={"login": "ana", "senha": "senha-forte-123"})
+
+    errada = await computador.put("/usuarios/eu/senha", json={"senha_atual": "errada", "senha_nova": "nova-senha-456"})
+    assert errada.status_code == 400
+
+    r = await computador.put("/usuarios/eu/senha", json={"senha_atual": "senha-forte-123", "senha_nova": "nova-senha-456"})
+    assert r.status_code == 204
+    assert (await computador.get("/auth/eu")).status_code == 200
+    assert (await celular.get("/auth/eu")).status_code == 401
+
+    antiga = await celular.post("/auth/login", json={"login": "ana", "senha": "senha-forte-123"})
+    nova = await celular.post("/auth/login", json={"login": "ana", "senha": "nova-senha-456"})
+    assert antiga.status_code == 401 and nova.status_code == 200
+
+
+# --- Imagem de perfil ---
+
+
+async def test_enviar_baixar_e_remover_imagem(cliente):
+    await registrar(cliente)
+    assert (await cliente.get("/usuarios/eu/imagem")).status_code == 404
+
+    r = await cliente.put("/usuarios/eu/imagem", files={"arquivo": ("../../foto.png", PNG, "image/png")})
+    assert r.status_code == 200 and r.json()["imagem_perfil_url"] == "/usuarios/eu/imagem"
+    baixada = await cliente.get("/usuarios/eu/imagem")
+    assert baixada.status_code == 200 and baixada.content == PNG
+    assert baixada.headers["content-type"] == "image/png"
+
+    # Trocar por outro formato substitui o arquivo anterior.
+    await cliente.put("/usuarios/eu/imagem", files={"arquivo": ("foto.jpg", JPEG, "image/jpeg")})
+    baixada = await cliente.get("/usuarios/eu/imagem")
+    assert baixada.content == JPEG and baixada.headers["content-type"] == "image/jpeg"
+    pasta = config.diretorio_dados / "imagens_perfil"
+    usuario_id = (await cliente.get("/auth/eu")).json()["id"]
+    assert not (pasta / f"{usuario_id}.png").exists()
+
+    assert (await cliente.delete("/usuarios/eu/imagem")).status_code == 204
+    assert (await cliente.get("/auth/eu")).json()["imagem_perfil_url"] is None
+    assert (await cliente.get("/usuarios/eu/imagem")).status_code == 404
+    assert not (pasta / f"{usuario_id}.jpg").exists()
+
+
+async def test_imagem_invalida_ou_grande_demais_e_recusada(cliente):
+    await registrar(cliente)
+    falsa = await cliente.put("/usuarios/eu/imagem", files={"arquivo": ("foto.png", b"<script>", "image/png")})
+    assert falsa.status_code == 415
+    grande = PNG + b"\x00" * config.imagem_perfil_max_bytes
+    assert (await cliente.put("/usuarios/eu/imagem", files={"arquivo": ("foto.png", grande, "image/png")})).status_code == 413
+    assert (await cliente.get("/auth/eu")).json()["imagem_perfil_url"] is None
+
+
+async def test_imagem_de_um_usuario_nao_aparece_para_outro(novo_cliente):
+    ana, bruno = novo_cliente(), novo_cliente()
+    await registrar(ana)
+    await registrar(bruno, username="bruno", email="bruno@exemplo.com")
+    await ana.put("/usuarios/eu/imagem", files={"arquivo": ("foto.png", PNG, "image/png")})
+    assert (await bruno.get("/usuarios/eu/imagem")).status_code == 404
