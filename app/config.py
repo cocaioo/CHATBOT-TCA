@@ -24,6 +24,10 @@ class Config(BaseSettings):
     diretorio_dados: Path = Path("dados")
     imagem_perfil_max_bytes: int = 2 * 1024 * 1024
     pdf_max_bytes: int = 50 * 1024 * 1024  # RF-002
+    # Soma dos PDFs de cada usuário, e espaço livre mínimo no disco para aceitar envios
+    # (o PostgreSQL fica no mesmo disco: disco cheio derrubaria a aplicação inteira)
+    cota_usuario_bytes: int = 500 * 1024 * 1024
+    reserva_disco_bytes: int = 500 * 1024 * 1024
 
     # Retenção: 1 hora sem atividade (seção 9, decisão 5)
     retencao_segundos: int = 3600

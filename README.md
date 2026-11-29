@@ -296,6 +296,7 @@ pelo servidor e tipo conferido pelo conteúdo do arquivo.
 ### Arquivos PDF (RF-002)
 
 Todas as rotas exigem login; o arquivo de outro usuário responde `404`, como se não existisse.
+Cada usuário tem uma cota de 500 MB em arquivos (`COTA_USUARIO_BYTES`).
 
 | Endpoint | Descrição |
 |---|---|
@@ -303,9 +304,18 @@ Todas as rotas exigem login; o arquivo de outro usuário responde `404`, como se
 | `GET /arquivos/{id}` | Dados de um PDF. |
 | `GET /arquivos/{id}/pdf` | Abre o PDF no navegador (ou baixa). |
 
-Respostas de erro do envio: `401` sem login (o arquivo não chega a ser lido), `413` acima de
-50 MB e `415` se o conteúdo não começar com `%PDF-` (renomear outro arquivo para `.pdf` não
-passa). O PDF fica em `dados/pdfs/<id>.pdf`; o nome enviado serve só para exibição.
+Respostas de erro do envio:
+
+| Código | Motivo |
+|---|---|
+| `401` | Sem login. Nada é gravado. |
+| `413` | Arquivo acima de 50 MB, ou o envio ultrapassaria a cota de 500 MB do usuário. |
+| `415` | O conteúdo não começa com `%PDF-` (renomear outro arquivo para `.pdf` não passa). |
+| `507` | O disco do servidor ficaria abaixo da reserva de 500 MB livres (`RESERVA_DISCO_BYTES`). |
+
+O PDF fica em `dados/pdfs/<id>.pdf`; o nome enviado serve só para exibição (recebe `.pdf` no fim
+se não tiver). Envios interrompidos não deixam arquivo: o parcial é apagado na hora ou, se o
+processo morrer no meio, na próxima inicialização.
 
 Por que no corpo e não em multipart: com multipart (`UploadFile`), o FastAPI recebe o arquivo
 inteiro antes de conferir o login. Com o PDF no corpo, a rota confere o login primeiro e depois
@@ -395,9 +405,16 @@ O nginx barra abusos antes de a requisição chegar ao Python:
 1. Crie `/etc/nginx/conf.d/limites.conf` (arquivos dessa pasta valem para todos os sites):
 
    ```nginx
-   # Até 10 requisições por minuto por IP nas rotas de senha e no upload de PDF
+   # Até 10 requisições por minuto por IP nas rotas de senha
    limit_req_zone $binary_remote_addr zone=login:10m rate=10r/m;
-   limit_req_zone $binary_remote_addr zone=upload:10m rate=10r/m;
+
+   # Até 10 envios de PDF por minuto por IP. Só o POST é limitado: a chave vazia dos outros
+   # métodos não entra na conta, então listar e abrir arquivos (GET) não recebe 429.
+   map $request_method $limite_upload {
+       POST    $binary_remote_addr;
+       default "";
+   }
+   limit_req_zone $limite_upload zone=upload:10m rate=10r/m;
    limit_req_status 429;
    ```
 
@@ -420,7 +437,8 @@ O nginx barra abusos antes de a requisição chegar ao Python:
        client_max_body_size 51m;     # PDF de até 50 MB + folga
        limit_req zone=upload burst=10 nodelay;
        proxy_request_buffering off;  # repassa o envio na hora: a aplicação confere o login
-                                     # antes de o arquivo ser recebido
+                                     # antes de o arquivo ser gravado
+       proxy_http_version 1.1;       # com HTTP/1.0, o nginx ainda guardaria envios "chunked"
        proxy_pass http://127.0.0.1:8000;
    }
    ```
@@ -438,8 +456,25 @@ O `burst=10` tolera várias pessoas atrás do mesmo IP (como a rede da UFPI) ent
 tempo. Acima disso, o nginx responde `429`.
 
 Sem `proxy_request_buffering off`, o nginx guardaria o PDF inteiro (até 51 MB) no próprio disco
-antes de repassá-lo, inclusive de quem não está logado. Desligado, a aplicação recusa o envio
-sem login logo no início, sem que o arquivo seja recebido inteiro.
+antes de repassá-lo, inclusive de quem não está logado. Desligado (e com `proxy_http_version
+1.1`), a aplicação recusa o envio sem login logo no início, e nada é gravado em disco.
+
+### Permissões dos arquivos
+
+Para os PDFs e imagens enviados não ficarem legíveis por outros usuários da instância, o
+serviço cria arquivos só para o próprio dono:
+
+```bash
+sudo systemctl edit chatbot     # abre um arquivo de ajustes; acrescente as duas linhas abaixo
+```
+
+```ini
+[Service]
+UMask=0077
+```
+
+Depois, `sudo systemctl restart chatbot`. Arquivos já existentes não mudam; para ajustá-los:
+`chmod -R go-rwx ~/CHATBOT-TCA/dados`.
 
 ### Logs
 

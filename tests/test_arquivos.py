@@ -1,12 +1,16 @@
+import asyncio
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
 
 from app.config import config
 from app.db import SessionLocal
+from app.main import app
 from app.models import Arquivo
+from app.rotas_arquivos import remover_envios_incompletos
 
 PDF = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
 
@@ -127,6 +131,9 @@ async def test_nome_e_limpo_e_so_serve_para_exibicao(cliente):
         "  com\ttab.pdf  ": "comtab.pdf",
         None: "documento.pdf",
         "": "documento.pdf",
+        "Relatório": "Relatório.pdf",
+        "planilha.xlsx": "planilha.xlsx.pdf",
+        "a" * 255: "a" * 251 + ".pdf",
     }
     for enviado, esperado in casos.items():
         r = await enviar(cliente, nome=enviado)
@@ -148,6 +155,122 @@ async def test_envio_interrompido_nao_deixa_arquivo_parcial(cliente):
     with pytest.raises(ConexaoCaiu):
         await cliente.post("/arquivos", content=corpo_interrompido())
     assert arquivos_no_disco() == []
+
+
+async def test_cliente_que_desconecta_nao_gera_erro_nem_arquivo(cliente):
+    """Desconexão real (mensagem ASGI http.disconnect no meio do envio): sem arquivo parcial
+    e sem exceção, que viraria traceback de erro no log do servidor."""
+    await logar(cliente)
+    mensagens = [{"type": "http.request", "body": PDF, "more_body": True}, {"type": "http.disconnect"}]
+    enviados = []
+
+    async def receive():
+        return mensagens.pop(0) if mensagens else {"type": "http.disconnect"}
+
+    async def send(mensagem):
+        enviados.append(mensagem)
+
+    cookie = f"{config.cookie_auth_nome}={cliente.cookies[config.cookie_auth_nome]}"
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+        "scheme": "https", "path": "/arquivos", "raw_path": b"/arquivos", "root_path": "",
+        "query_string": b"", "headers": [(b"host", b"teste"), (b"cookie", cookie.encode())],
+        "client": ("127.0.0.1", 1234), "server": ("teste", 443),
+    }
+    await app(scope, receive, send)
+    assert enviados[0]["status"] == 400
+    assert arquivos_no_disco() == []
+
+
+async def test_assinatura_dividida_entre_pedacos(cliente):
+    await logar(cliente)
+
+    def em_dois(primeiro, resto):
+        async def gerar():
+            yield primeiro
+            yield resto
+        return gerar()
+
+    assert (await cliente.post("/arquivos", content=em_dois(b"%P", PDF[2:]))).status_code == 201
+    assert (await cliente.post("/arquivos", content=em_dois(b"%P", b"X-falso"))).status_code == 415
+
+
+async def test_content_type_enviado_e_ignorado(cliente):
+    await logar(cliente)
+    r = await cliente.post("/arquivos", content=PDF, headers={"Content-Type": "text/html"})
+    assert r.status_code == 201
+
+
+async def test_nome_longo_demais_e_recusado(cliente):
+    await logar(cliente)
+    assert (await enviar(cliente, nome="a" * 256)).status_code == 422
+
+
+# --- Cota por usuário e espaço em disco ---
+
+
+async def test_cota_por_usuario(novo_cliente, monkeypatch):
+    monkeypatch.setattr(config, "cota_usuario_bytes", 2 * len(PDF))
+    ana = await logar(novo_cliente(), "ana")
+    bruno = await logar(novo_cliente(), "bruno")
+    assert (await enviar(ana)).status_code == 201
+    assert (await enviar(ana)).status_code == 201
+
+    r = await enviar(ana)
+    assert r.status_code == 413 and "cota" in r.json()["detail"]
+    assert len(arquivos_no_disco()) == 2
+    # A cota é de cada usuário.
+    assert (await enviar(bruno)).status_code == 201
+
+
+async def test_cota_excedida_pelo_tamanho_declarado_e_recusada_sem_ler(cliente, monkeypatch):
+    monkeypatch.setattr(config, "cota_usuario_bytes", len(PDF))
+    await logar(cliente)
+    corpo, estado = corpo_vigiado(PDF)
+    r = await cliente.post("/arquivos", content=corpo, headers={"Content-Length": str(len(PDF) + 1)})
+    assert r.status_code == 413 and "cota" in r.json()["detail"] and not estado["lido"]
+
+
+async def test_cota_excedida_durante_envio_sem_content_length(cliente, monkeypatch):
+    monkeypatch.setattr(config, "cota_usuario_bytes", len(PDF))
+
+    async def em_pedacos():
+        yield PDF
+        yield b"0"
+
+    await logar(cliente)
+    r = await cliente.post("/arquivos", content=em_pedacos())
+    assert r.status_code == 413 and "cota" in r.json()["detail"]
+    assert arquivos_no_disco() == []
+
+
+async def test_envios_simultaneos_nao_furam_a_cota(cliente, monkeypatch):
+    monkeypatch.setattr(config, "cota_usuario_bytes", 2 * len(PDF))
+    await logar(cliente)
+    respostas = await asyncio.gather(*(enviar(cliente) for _ in range(4)))
+    assert sorted(r.status_code for r in respostas) == [201, 201, 413, 413]
+    assert len(arquivos_no_disco()) == 2
+    async with SessionLocal() as db:
+        assert len((await db.scalars(select(Arquivo))).all()) == 2
+
+
+async def test_disco_sem_reserva_recusa_envio_sem_ler(cliente, monkeypatch):
+    import app.rotas_arquivos as rotas
+
+    await logar(cliente)
+    monkeypatch.setattr(rotas.shutil, "disk_usage", lambda _: SimpleNamespace(free=config.reserva_disco_bytes))
+    corpo, estado = corpo_vigiado(PDF)
+    r = await cliente.post("/arquivos", content=corpo, headers={"Content-Length": str(len(PDF))})
+    assert r.status_code == 507 and not estado["lido"]
+    assert arquivos_no_disco() == []
+
+
+async def test_inicializacao_remove_envios_incompletos(banco):
+    pasta().mkdir(parents=True, exist_ok=True)
+    (pasta() / "abc.parcial").write_bytes(b"%PDF-meio")
+    (pasta() / "def.pdf").write_bytes(PDF)
+    assert await remover_envios_incompletos() == 1
+    assert arquivos_no_disco() == ["def.pdf"]
 
 
 # --- Consulta e controle de acesso ---
