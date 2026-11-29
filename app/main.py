@@ -15,6 +15,7 @@ from .monitoramento import coletar_metricas, laco_instancia, laco_metricas
 from .models import Base
 from .retencao import laco_limpeza
 from .rotas import router
+from .rotas_arquivos import remover_envios_incompletos, router as router_arquivos
 from .rotas_auth import router_auth, router_usuarios
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -26,6 +27,10 @@ Chatbot multiusuário com histórico persistente por conversa.
 username ou email. A sessão de login fica no cookie `sessao_usuario` (`HttpOnly`, válido por
 7 dias), separado do cookie da conversa. Pelo Swagger, o navegador envia o cookie sozinho.
 `POST /auth/logout` encerra a sessão no servidor.
+
+**Arquivos:** `POST /arquivos?nome=<nome>.pdf` recebe o PDF (até 50 MB) direto no corpo da
+requisição; no Swagger, use o botão de escolher arquivo. O tipo é conferido pelo conteúdo.
+Cada usuário tem uma cota de 500 MB em arquivos.
 
 **Sessão:** cada cliente tem uma única conversa, identificada por um cookie de sessão
 (`HttpOnly`, válido por 1 hora sem atividade). Pelo Swagger, o navegador guarda e envia o
@@ -46,6 +51,7 @@ async def lifespan(app: FastAPI):
     async with engine.begin() as conexao:
         await conexao.run_sync(Base.metadata.create_all)
     app.state.llm = criar_llm()
+    await remover_envios_incompletos()
     limpeza = asyncio.create_task(laco_limpeza())
     app.state.metricas = coletar_metricas(cpu_inicial=True)
     metricas = asyncio.create_task(laco_metricas(app))
@@ -74,6 +80,7 @@ async def erro_validacao(request: Request, exc: RequestValidationError):
 
 app.include_router(router_auth)
 app.include_router(router_usuarios)
+app.include_router(router_arquivos)
 app.include_router(router)
 
 

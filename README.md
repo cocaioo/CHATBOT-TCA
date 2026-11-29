@@ -293,11 +293,41 @@ login respondem `401`.
 As imagens ficam em `dados/imagens_perfil/` (configurável por `DIRETORIO_DADOS`), com nome gerado
 pelo servidor e tipo conferido pelo conteúdo do arquivo.
 
+### Arquivos PDF (RF-002)
+
+Todas as rotas exigem login; o arquivo de outro usuário responde `404`, como se não existisse.
+Cada usuário tem uma cota de 500 MB em arquivos (`COTA_USUARIO_BYTES`).
+
+| Endpoint | Descrição |
+|---|---|
+| `POST /arquivos?nome=<nome>.pdf` | Envia um PDF de até 50 MB **direto no corpo** (não em multipart). No Swagger, use o botão de escolher arquivo. Devolve `id`, `nome`, `tamanho_bytes` e `enviado_em`. |
+| `GET /arquivos/{id}` | Dados de um PDF. |
+| `GET /arquivos/{id}/pdf` | Abre o PDF no navegador (ou baixa). |
+
+Respostas de erro do envio:
+
+| Código | Motivo |
+|---|---|
+| `401` | Sem login. Nada é gravado. |
+| `413` | Arquivo acima de 50 MB, ou o envio ultrapassaria a cota de 500 MB do usuário. |
+| `415` | O conteúdo não começa com `%PDF-` (renomear outro arquivo para `.pdf` não passa). |
+| `507` | O disco do servidor ficaria abaixo da reserva de 500 MB livres (`RESERVA_DISCO_BYTES`). |
+
+O PDF fica em `dados/pdfs/<id>.pdf`; o nome enviado serve só para exibição (recebe `.pdf` no fim
+se não tiver). Envios interrompidos não deixam arquivo: o parcial é apagado na hora ou, se o
+processo morrer no meio, na próxima inicialização.
+
+Por que no corpo e não em multipart: com multipart (`UploadFile`), o FastAPI recebe o arquivo
+inteiro antes de conferir o login. Com o PDF no corpo, a rota confere o login primeiro e depois
+lê o envio em pedaços, gravando direto no disco e parando assim que passa de 50 MB.
+
 ### Usando com `curl`
 
 O `curl` precisa guardar o cookie entre as chamadas:
 
 ```bash
+curl -b cookies.txt --data-binary @relatorio.pdf -H "Content-Type: application/pdf"   "https://13.58.162.232/arquivos?nome=relatorio.pdf"
+
 curl -c cookies.txt -b cookies.txt -N -X POST https://13.58.162.232/conversa/mensagens \
   -H "Content-Type: application/json" -d '{"pergunta": "Olá!"}'
 
@@ -377,6 +407,14 @@ O nginx barra abusos antes de a requisição chegar ao Python:
    ```nginx
    # Até 10 requisições por minuto por IP nas rotas de senha
    limit_req_zone $binary_remote_addr zone=login:10m rate=10r/m;
+
+   # Até 10 envios de PDF por minuto por IP. Só o POST é limitado: a chave vazia dos outros
+   # métodos não entra na conta, então listar e abrir arquivos (GET) não recebe 429.
+   map $request_method $limite_upload {
+       POST    $binary_remote_addr;
+       default "";
+   }
+   limit_req_zone $limite_upload zone=upload:10m rate=10r/m;
    limit_req_status 429;
    ```
 
@@ -394,9 +432,18 @@ O nginx barra abusos antes de a requisição chegar ao Python:
        limit_req zone=login burst=10 nodelay;
        proxy_pass http://127.0.0.1:8000;
    }
+
+   location = /arquivos {
+       client_max_body_size 51m;     # PDF de até 50 MB + folga
+       limit_req zone=upload burst=10 nodelay;
+       proxy_request_buffering off;  # repassa o envio na hora: a aplicação confere o login
+                                     # antes de o arquivo ser gravado
+       proxy_http_version 1.1;       # com HTTP/1.0, o nginx ainda guardaria envios "chunked"
+       proxy_pass http://127.0.0.1:8000;
+   }
    ```
 
-   As linhas `proxy_set_header` não são herdadas de outro `location`: copie para esses dois
+   As linhas `proxy_set_header` não são herdadas de outro `location`: copie para esses
    blocos as mesmas que existem no `location /`.
 
 3. Teste a configuração e recarregue o nginx sem derrubar conexões:
@@ -406,8 +453,28 @@ O nginx barra abusos antes de a requisição chegar ao Python:
    ```
 
 O `burst=10` tolera várias pessoas atrás do mesmo IP (como a rede da UFPI) entrando ao mesmo
-tempo. Acima disso, o nginx responde `429`. Quando houver upload de PDF (RF-002), a rota dele
-recebe o próprio bloco com `client_max_body_size 51m`.
+tempo. Acima disso, o nginx responde `429`.
+
+Sem `proxy_request_buffering off`, o nginx guardaria o PDF inteiro (até 51 MB) no próprio disco
+antes de repassá-lo, inclusive de quem não está logado. Desligado (e com `proxy_http_version
+1.1`), a aplicação recusa o envio sem login logo no início, e nada é gravado em disco.
+
+### Permissões dos arquivos
+
+Para os PDFs e imagens enviados não ficarem legíveis por outros usuários da instância, o
+serviço cria arquivos só para o próprio dono:
+
+```bash
+sudo systemctl edit chatbot     # abre um arquivo de ajustes; acrescente as duas linhas abaixo
+```
+
+```ini
+[Service]
+UMask=0077
+```
+
+Depois, `sudo systemctl restart chatbot`. Arquivos já existentes não mudam; para ajustá-los:
+`chmod -R go-rwx ~/CHATBOT-TCA/dados`.
 
 ### Logs
 

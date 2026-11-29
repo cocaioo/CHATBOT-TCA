@@ -1,4 +1,5 @@
 import os
+import shutil
 import tempfile
 
 # Antes de importar a aplicação: banco de teste e modelo simulado.
@@ -25,6 +26,8 @@ async def banco():
     yield
     # Cada teste roda em um event loop próprio; descarta conexões do loop anterior.
     await engine.dispose()
+    # Apaga imagens e PDFs enviados, para não acumular arquivos de 50 MB entre testes.
+    shutil.rmtree(os.environ["DIRETORIO_DADOS"], ignore_errors=True)
 
 
 @pytest.fixture
