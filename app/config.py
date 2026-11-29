@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -11,6 +13,16 @@ class Config(BaseSettings):
     # Sessão (seção 2 dos requisitos)
     cookie_nome: str = "sessao"
     cookie_secure: bool = True
+
+    # Autenticação de usuários (RF-001): cookie próprio, separado do cookie da conversa
+    cookie_auth_nome: str = "sessao_usuario"
+    sessao_usuario_segundos: int = 7 * 24 * 3600
+    # Hashes de senha (Argon2) calculados ao mesmo tempo; a t3.micro tem 2 vCPUs
+    hash_senha_simultaneos: int = 2
+
+    # Arquivos enviados pelos usuários (imagens de perfil; depois, os PDFs)
+    diretorio_dados: Path = Path("dados")
+    imagem_perfil_max_bytes: int = 2 * 1024 * 1024
 
     # Retenção: 1 hora sem atividade (seção 9, decisão 5)
     retencao_segundos: int = 3600

@@ -268,6 +268,31 @@ Respostas de erro:
 | `409` | Ainda há uma resposta em geração nesta conversa. Aguarde e envie de novo. |
 | `422` | Pergunta vazia ou com mais de 4000 caracteres. |
 
+### Autenticação e perfil (RF-001)
+
+A sessão de login fica no cookie `sessao_usuario` (`HttpOnly`, `Secure`, `SameSite=Lax`, válido
+por 7 dias), separado do cookie da conversa. O servidor guarda só o hash SHA-256 do token, e as
+senhas são guardadas com Argon2id
+(parâmetros da OWASP: 19 MiB por hash, no máximo 2 hashes ao mesmo tempo, configurável por
+`HASH_SENHA_SIMULTANEOS`). Um novo login no mesmo navegador revoga a sessão anterior. Erros de
+validação (`422`) não devolvem os valores enviados, para não ecoar senhas. Rotas de perfil sem
+login respondem `401`.
+
+| Endpoint | Descrição |
+|---|---|
+| `POST /auth/registro` | Cadastra e já entra logado. Obrigatórios: `nome_completo`, `username`, `email`, `senha` (mín. 8). Opcional: `descricao`. `409` se username ou email já existir. |
+| `POST /auth/login` | `{"login": "<username ou email>", "senha": "..."}`. `401` com mensagem única para usuário inexistente ou senha errada. |
+| `POST /auth/logout` | Encerra a sessão no servidor e apaga o cookie. |
+| `GET /auth/eu` | Dados do usuário logado (nunca inclui a senha). |
+| `PATCH /usuarios/eu` | Edita `nome_completo`, `username`, `email` ou `descricao`; só os campos enviados mudam. |
+| `PUT /usuarios/eu/senha` | `{"senha_atual", "senha_nova"}`. Encerra as sessões dos outros dispositivos. |
+| `PUT /usuarios/eu/imagem` | Envia a imagem de perfil (campo `arquivo`, PNG, JPEG ou WebP, até 2 MB). |
+| `GET /usuarios/eu/imagem` | Baixa a imagem de perfil. `404` se não houver. |
+| `DELETE /usuarios/eu/imagem` | Remove a imagem de perfil. |
+
+As imagens ficam em `dados/imagens_perfil/` (configurável por `DIRETORIO_DADOS`), com nome gerado
+pelo servidor e tipo conferido pelo conteúdo do arquivo.
+
 ### Usando com `curl`
 
 O `curl` precisa guardar o cookie entre as chamadas:
@@ -335,6 +360,54 @@ sudo systemctl restart chatbot
 Tabelas novas são criadas na inicialização, mas colunas novas em tabelas existentes não: se a
 versão trouxer um `infra/migracao-*.sql`, rode-o antes de reiniciar, com
 `sudo -u postgres psql -d chatbot -f infra/migracao-<nome>.sql`.
+
+### Limites no nginx
+
+O nginx barra abusos antes de a requisição chegar ao Python:
+
+- **Tamanho do corpo:** o FastAPI lê um upload `multipart` inteiro, gravando-o em disco
+  temporário, antes de conferir login e tamanho. Sem limite no nginx, alguém sem login poderia
+  enviar gigabytes e encher o disco. O limite é definido por rota: baixo por padrão, maior só
+  onde há upload. O padrão do próprio nginx (1 MB) recusaria imagens de perfil válidas entre
+  1 e 2 MB.
+- **Tentativas de login:** sem limite, uma senha pode ser testada à força bruta sem parar.
+
+1. Crie `/etc/nginx/conf.d/limites.conf` (arquivos dessa pasta valem para todos os sites):
+
+   ```nginx
+   # Até 10 requisições por minuto por IP nas rotas de senha
+   limit_req_zone $binary_remote_addr zone=login:10m rate=10r/m;
+   limit_req_status 429;
+   ```
+
+2. No bloco `server` da porta 443 do site da aplicação, adicione:
+
+   ```nginx
+   client_max_body_size 1m;
+
+   location = /usuarios/eu/imagem {
+       client_max_body_size 3m;      # imagem de até 2 MB + folga do multipart
+       proxy_pass http://127.0.0.1:8000;
+   }
+
+   location ~ ^/(auth/login|auth/registro|usuarios/eu/senha)$ {
+       limit_req zone=login burst=10 nodelay;
+       proxy_pass http://127.0.0.1:8000;
+   }
+   ```
+
+   As linhas `proxy_set_header` não são herdadas de outro `location`: copie para esses dois
+   blocos as mesmas que existem no `location /`.
+
+3. Teste a configuração e recarregue o nginx sem derrubar conexões:
+
+   ```bash
+   sudo nginx -t && sudo systemctl reload nginx
+   ```
+
+O `burst=10` tolera várias pessoas atrás do mesmo IP (como a rede da UFPI) entrando ao mesmo
+tempo. Acima disso, o nginx responde `429`. Quando houver upload de PDF (RF-002), a rota dele
+recebe o próprio bloco com `client_max_body_size 51m`.
 
 ### Logs
 

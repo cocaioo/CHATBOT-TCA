@@ -3,8 +3,10 @@ import logging
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .db import engine
@@ -13,11 +15,17 @@ from .monitoramento import coletar_metricas, laco_instancia, laco_metricas
 from .models import Base
 from .retencao import laco_limpeza
 from .rotas import router
+from .rotas_auth import router_auth, router_usuarios
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 DESCRICAO = """
 Chatbot multiusuário com histórico persistente por conversa.
+
+**Autenticação:** `POST /auth/registro` cadastra e já entra logado; `POST /auth/login` aceita
+username ou email. A sessão de login fica no cookie `sessao_usuario` (`HttpOnly`, válido por
+7 dias), separado do cookie da conversa. Pelo Swagger, o navegador envia o cookie sozinho.
+`POST /auth/logout` encerra a sessão no servidor.
 
 **Sessão:** cada cliente tem uma única conversa, identificada por um cookie de sessão
 (`HttpOnly`, válido por 1 hora sem atividade). Pelo Swagger, o navegador guarda e envia o
@@ -53,6 +61,19 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Chatbot TCA", description=DESCRICAO, version="0.1.0", lifespan=lifespan)
+
+
+@app.exception_handler(RequestValidationError)
+async def erro_validacao(request: Request, exc: RequestValidationError):
+    """Igual ao 422 padrão do FastAPI, mas sem o campo "input": ele ecoa o valor recebido,
+    o que devolveria (e espalharia por logs) a senha digitada. Em campo ausente, o "input"
+    é o corpo inteiro, então a remoção vale para todos os erros."""
+    erros = [{chave: valor for chave, valor in erro.items() if chave != "input"} for erro in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(erros)})
+
+
+app.include_router(router_auth)
+app.include_router(router_usuarios)
 app.include_router(router)
 
 

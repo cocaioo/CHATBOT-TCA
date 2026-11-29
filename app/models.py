@@ -37,3 +37,31 @@ class Mensagem(Base):
     papel: Mapped[str] = mapped_column(String(16))  # "usuario" ou "assistente"
     conteudo: Mapped[str] = mapped_column(Text)
     criada_em: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Usuario(Base):
+    __tablename__ = "usuarios"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    nome_completo: Mapped[str] = mapped_column(String(120))
+    # Username e email são guardados em minúsculas: a unicidade não diferencia maiúsculas
+    username: Mapped[str] = mapped_column(String(30), unique=True)
+    email: Mapped[str] = mapped_column(String(254), unique=True)
+    # Hash Argon2 (inclui sal e parâmetros); a senha em si nunca é armazenada
+    senha_hash: Mapped[str] = mapped_column(String(255))
+    descricao: Mapped[str | None] = mapped_column(Text)
+    # Nome do arquivo dentro de <diretorio_dados>/imagens_perfil
+    imagem_perfil: Mapped[str | None] = mapped_column(String(64))
+    criado_em: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class SessaoUsuario(Base):
+    __tablename__ = "sessoes_usuario"
+
+    # SHA-256 do token do cookie: um vazamento do banco não entrega sessões válidas
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    usuario_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("usuarios.id", ondelete="CASCADE"), index=True
+    )
+    criada_em: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    expira_em: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)

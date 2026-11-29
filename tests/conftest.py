@@ -1,10 +1,12 @@
 import os
+import tempfile
 
 # Antes de importar a aplicação: banco de teste e modelo simulado.
 os.environ["DATABASE_URL"] = os.environ.get(
     "TEST_DATABASE_URL", "postgresql+asyncpg://chatbot:chatbot@localhost:5434/chatbot_test"
 )
 os.environ["LLM_PROVEDOR"] = "falso"
+os.environ["DIRETORIO_DADOS"] = tempfile.mkdtemp(prefix="chatbot-testes-")
 
 import httpx  # noqa: E402
 import pytest  # noqa: E402
