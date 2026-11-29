@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, select, update
@@ -54,7 +55,9 @@ async def test_senha_guardada_como_hash_argon2(cliente):
     async with SessionLocal() as db:
         usuario = await db.scalar(select(Usuario))
         sessao = await db.scalar(select(SessaoUsuario))
-    assert usuario.senha_hash.startswith("$argon2id$") and "senha-forte-123" not in usuario.senha_hash
+    # Parâmetros da OWASP (19 MiB, 2 iterações, 1 thread), não o padrão de 64 MiB.
+    assert usuario.senha_hash.startswith("$argon2id$v=19$m=19456,t=2,p=1$")
+    assert "senha-forte-123" not in usuario.senha_hash
     # O banco guarda só o hash do token, nunca o valor do cookie.
     assert sessao.token_hash != cliente.cookies[COOKIE] and len(sessao.token_hash) == 64
 
@@ -115,6 +118,56 @@ async def test_login_invalido_nao_revela_o_motivo(novo_cliente):
     assert senha_errada.status_code == inexistente.status_code == 401
     assert senha_errada.json() == inexistente.json()
     assert COOKIE not in cliente.cookies
+
+
+async def test_erro_de_validacao_nao_devolve_a_senha(cliente):
+    curta = await registrar(cliente, senha="curta12")
+    sem_email = await cliente.post("/auth/registro", json={**dados(senha="segredo-123456"), "email": None})
+    faltando = await cliente.post("/auth/registro", json={"username": "ana", "senha": "segredo-123456"})
+    login = await cliente.post("/auth/login", json={"login": "", "senha": "segredo-123456"})
+    for r in (curta, sem_email, faltando, login):
+        assert r.status_code == 422
+        assert "curta12" not in r.text and "segredo-123456" not in r.text
+        assert all("input" not in erro and erro["loc"] for erro in r.json()["detail"])
+
+
+async def test_novo_login_revoga_a_sessao_anterior_do_navegador(cliente):
+    await registrar(cliente)
+    anterior = cliente.cookies[COOKIE]
+    r = await cliente.post("/auth/login", json={"login": "ana", "senha": "senha-forte-123"})
+    assert r.status_code == 200 and cliente.cookies[COOKIE] != anterior
+    assert await contar_sessoes() == 1
+    cliente.cookies.set(COOKIE, anterior, domain="teste.local")
+    assert (await cliente.get("/auth/eu")).status_code == 401
+
+
+async def test_hashes_de_senha_simultaneos_sao_limitados(novo_cliente, monkeypatch):
+    import threading
+    import time
+
+    from app import auth
+
+    ativos = maximo = 0
+    trava = threading.Lock()
+    original = auth._hasher
+
+    class HasherLento:
+        def hash(self, senha):
+            nonlocal ativos, maximo
+            with trava:
+                ativos += 1
+                maximo = max(maximo, ativos)
+            time.sleep(0.05)
+            with trava:
+                ativos -= 1
+            return original.hash(senha)
+
+    monkeypatch.setattr(auth, "_hasher", HasherLento())
+    respostas = await asyncio.gather(*(
+        registrar(novo_cliente(), username=f"user{i}", email=f"user{i}@exemplo.com") for i in range(8)
+    ))
+    assert all(r.status_code == 201 for r in respostas)
+    assert maximo == config.hash_senha_simultaneos
 
 
 async def test_rotas_protegidas_exigem_login(cliente):

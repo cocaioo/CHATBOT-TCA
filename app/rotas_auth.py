@@ -13,7 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .auth import (
-    encerrar_outras_sessoes, encerrar_sessao, gerar_hash_senha, iniciar_sessao,
+    encerrar_outras_sessoes, encerrar_sessao, gerar_hash_senha, iniciar_sessao, liberar_conexao,
     obter_usuario_atual, verificar_senha,
 )
 from .config import config
@@ -129,8 +129,12 @@ async def _salvar(db: AsyncSession) -> None:
     summary="Cadastrar um usuário (já entra logado)",
     responses={409: {"description": "Username ou email já cadastrado"}},
 )
-async def registrar(entrada: RegistroEntrada, response: Response, db: AsyncSession = Depends(obter_db)):
+async def registrar(
+    entrada: RegistroEntrada, request: Request, response: Response,
+    db: AsyncSession = Depends(obter_db),
+):
     await _conferir_disponibilidade(db, entrada.username, entrada.email)
+    await liberar_conexao(db)
     usuario = Usuario(
         nome_completo=entrada.nome_completo,
         username=entrada.username,
@@ -141,7 +145,7 @@ async def registrar(entrada: RegistroEntrada, response: Response, db: AsyncSessi
     db.add(usuario)
     await _salvar(db)
     await db.refresh(usuario)  # carrega criado_em, gerado pelo banco
-    await iniciar_sessao(db, response, usuario.id)
+    await iniciar_sessao(db, request, response, usuario.id)
     return _saida(usuario)
 
 
@@ -149,13 +153,17 @@ async def registrar(entrada: RegistroEntrada, response: Response, db: AsyncSessi
     "/login", response_model=UsuarioSaida, summary="Entrar com username ou email",
     responses={401: {"description": MSG_LOGIN_INVALIDO}},
 )
-async def login(entrada: LoginEntrada, response: Response, db: AsyncSession = Depends(obter_db)):
+async def login(
+    entrada: LoginEntrada, request: Request, response: Response,
+    db: AsyncSession = Depends(obter_db),
+):
     coluna = Usuario.email if "@" in entrada.login else Usuario.username
     usuario = await db.scalar(select(Usuario).where(coluna == entrada.login))
+    await liberar_conexao(db)
     # Sempre verifica um hash (mesmo sem usuário) para não revelar quem está cadastrado.
     if not await verificar_senha(usuario.senha_hash if usuario else None, entrada.senha):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=MSG_LOGIN_INVALIDO)
-    await iniciar_sessao(db, response, usuario.id)
+    await iniciar_sessao(db, request, response, usuario.id)
     return _saida(usuario)
 
 
@@ -202,6 +210,7 @@ async def trocar_senha(
     db: AsyncSession = Depends(obter_db),
 ):
     """Encerra as sessões de outros dispositivos; a sessão atual continua válida."""
+    await liberar_conexao(db)
     if not await verificar_senha(usuario.senha_hash, entrada.senha_atual):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=MSG_SENHA_ATUAL)
     usuario.senha_hash = await gerar_hash_senha(entrada.senha_nova)

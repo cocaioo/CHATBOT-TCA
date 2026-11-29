@@ -17,6 +17,8 @@ class Config(BaseSettings):
     # Autenticação de usuários (RF-001): cookie próprio, separado do cookie da conversa
     cookie_auth_nome: str = "sessao_usuario"
     sessao_usuario_segundos: int = 7 * 24 * 3600
+    # Hashes de senha (Argon2) calculados ao mesmo tempo; a t3.micro tem 2 vCPUs
+    hash_senha_simultaneos: int = 2
 
     # Arquivos enviados pelos usuários (imagens de perfil; depois, os PDFs)
     diretorio_dados: Path = Path("dados")

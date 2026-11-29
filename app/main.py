@@ -3,8 +3,10 @@ import logging
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .db import engine
@@ -59,6 +61,17 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Chatbot TCA", description=DESCRICAO, version="0.1.0", lifespan=lifespan)
+
+
+@app.exception_handler(RequestValidationError)
+async def erro_validacao(request: Request, exc: RequestValidationError):
+    """Igual ao 422 padrão do FastAPI, mas sem o campo "input": ele ecoa o valor recebido,
+    o que devolveria (e espalharia por logs) a senha digitada. Em campo ausente, o "input"
+    é o corpo inteiro, então a remoção vale para todos os erros."""
+    erros = [{chave: valor for chave, valor in erro.items() if chave != "input"} for erro in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(erros)})
+
+
 app.include_router(router_auth)
 app.include_router(router_usuarios)
 app.include_router(router)

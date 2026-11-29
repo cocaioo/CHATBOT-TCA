@@ -272,7 +272,11 @@ Respostas de erro:
 
 A sessão de login fica no cookie `sessao_usuario` (`HttpOnly`, `Secure`, `SameSite=Lax`, válido
 por 7 dias), separado do cookie da conversa. O servidor guarda só o hash SHA-256 do token, e as
-senhas são guardadas com Argon2id. Rotas de perfil sem login respondem `401`.
+senhas são guardadas com Argon2id
+(parâmetros da OWASP: 19 MiB por hash, no máximo 2 hashes ao mesmo tempo, configurável por
+`HASH_SENHA_SIMULTANEOS`). Um novo login no mesmo navegador revoga a sessão anterior. Erros de
+validação (`422`) não devolvem os valores enviados, para não ecoar senhas. Rotas de perfil sem
+login respondem `401`.
 
 | Endpoint | Descrição |
 |---|---|
