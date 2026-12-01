@@ -1,5 +1,4 @@
-"""Remoção de conversas com 1 hora sem atividade (seção 9, decisão 5)
-e de sessões de login expiradas."""
+"""Limpeza de conversas inativas, sessões expiradas e exclusões pendentes de PDFs."""
 
 import asyncio
 import logging
@@ -12,6 +11,7 @@ from .auth import remover_sessoes_expiradas
 from .config import config
 from .db import SessionLocal
 from .models import Conversa
+from .rotas_arquivos import recuperar_exclusoes_incompletas
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +34,7 @@ async def laco_limpeza() -> None:
                 logger.info("Conversas inativas removidas: %d", removidas)
             if sessoes:
                 logger.info("Sessões de login expiradas removidas: %d", sessoes)
+            await recuperar_exclusoes_incompletas()
         except Exception:
-            logger.exception("Falha na limpeza de conversas inativas")
+            logger.exception("Falha na rotina de limpeza")
         await asyncio.sleep(config.intervalo_limpeza_segundos)

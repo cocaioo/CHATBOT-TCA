@@ -1,16 +1,25 @@
 import asyncio
 import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+import anyio
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import retencao, rotas_arquivos
 from app.config import config
 from app.db import SessionLocal
 from app.main import app
-from app.models import Arquivo
-from app.rotas_arquivos import remover_envios_incompletos
+from app.models import Arquivo, Usuario
+from app.rotas_arquivos import (
+    obter_arquivos_do_usuario,
+    recuperar_exclusoes_incompletas,
+    remover_envios_incompletos,
+)
 
 PDF = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
 
@@ -306,3 +315,193 @@ async def test_arquivo_inexistente_ou_id_invalido(cliente):
     await logar(cliente)
     assert (await cliente.get(f"/arquivos/{uuid.uuid4()}")).status_code == 404
     assert (await cliente.get("/arquivos/nao-e-uuid")).status_code == 422
+
+
+# --- Listagem, seleção e exclusão ---
+
+
+async def test_listagem_e_exclusao_exigem_login(cliente):
+    assert (await cliente.get("/arquivos")).status_code == 401
+    assert (await cliente.delete(f"/arquivos/{uuid.uuid4()}")).status_code == 401
+
+
+async def test_listagem_vazia(cliente):
+    await logar(cliente)
+    resposta = await cliente.get("/arquivos")
+    assert resposta.status_code == 200
+    assert resposta.json() == {
+        "arquivos": [], "total": 0, "usado_bytes": 0, "cota_bytes": config.cota_usuario_bytes,
+    }
+
+
+async def test_listagem_paginada_ordenada_e_restrita_ao_dono(novo_cliente):
+    ana = await logar(novo_cliente(), "ana")
+    bruno = await logar(novo_cliente(), "bruno")
+    assert (await enviar(bruno)).status_code == 201
+    ana_id = uuid.UUID((await ana.get("/auth/eu")).json()["id"])
+    inicio = datetime(2026, 1, 1, tzinfo=UTC)
+    async with SessionLocal() as db:
+        db.add_all([
+            Arquivo(
+                id=uuid.UUID(int=i), usuario_id=ana_id, nome=f"{i}.pdf", tamanho_bytes=i,
+                enviado_em=inicio + timedelta(days=(12 - i) // 2),
+            )
+            for i in range(1, 13)
+        ])
+        await db.commit()
+
+    paginas = [
+        ({}, [2, 1, 4, 3, 6, 5, 8, 7, 10, 9]),
+        ({"deslocamento": 10}, [12, 11]),
+        ({"deslocamento": 12}, []),
+        ({"deslocamento": 2**63 - 1}, []),
+    ]
+    for params, ids in paginas:
+        resposta = await ana.get("/arquivos", params=params)
+        assert resposta.status_code == 200
+        corpo = resposta.json()
+        assert [item["id"] for item in corpo["arquivos"]] == [str(uuid.UUID(int=i)) for i in ids]
+        for item, i in zip(corpo["arquivos"], ids):
+            assert item["nome"] == f"{i}.pdf" and item["tamanho_bytes"] == i
+            assert datetime.fromisoformat(item["enviado_em"]) == inicio + timedelta(days=(12 - i) // 2)
+        assert corpo["total"] == 12 and corpo["usado_bytes"] == sum(range(1, 13))
+        assert corpo["cota_bytes"] == config.cota_usuario_bytes
+    assert (await ana.get("/arquivos", params={"deslocamento": -1})).status_code == 422
+    assert (await ana.get("/arquivos", params={"deslocamento": 2**63})).status_code == 422
+
+
+async def test_exclusao_remove_pdf_e_libera_cota(cliente, monkeypatch):
+    monkeypatch.setattr(config, "cota_usuario_bytes", len(PDF))
+    await logar(cliente)
+    enviado = await enviar(cliente)
+    assert enviado.status_code == 201
+    arquivo_id = enviado.json()["id"]
+    assert (await enviar(cliente)).status_code == 413
+
+    respostas = await asyncio.gather(
+        cliente.delete(f"/arquivos/{arquivo_id}"), cliente.delete(f"/arquivos/{arquivo_id}"),
+    )
+    sucesso, repeticao = sorted(respostas, key=lambda resposta: resposta.status_code)
+    assert sucesso.status_code == 204 and sucesso.content == b""
+    assert repeticao.status_code == 404
+    assert arquivos_no_disco() == []
+    async with SessionLocal() as db:
+        assert await db.get(Arquivo, uuid.UUID(arquivo_id)) is None
+    assert (await cliente.get("/arquivos")).json()["usado_bytes"] == 0
+    assert (await enviar(cliente)).status_code == 201
+
+
+async def test_exclusao_restaura_pdf_se_commit_falhar(cliente, monkeypatch):
+    await logar(cliente)
+    arquivo_id = (await enviar(cliente)).json()["id"]
+    iniciou_recuperacao = asyncio.Event()
+    retomar_recuperacao = asyncio.Event()
+    reconciliar = rotas_arquivos._reconciliar_exclusao
+
+    async def falhar_commit(self):
+        raise RuntimeError("falha simulada no commit")
+
+    async def pausar_recuperacao(db, arquivo_id):
+        iniciou_recuperacao.set()
+        await retomar_recuperacao.wait()
+        await reconciliar(db, arquivo_id)
+
+    with monkeypatch.context() as contexto:
+        contexto.setattr(AsyncSession, "commit", falhar_commit)
+        contexto.setattr(rotas_arquivos, "_reconciliar_exclusao", pausar_recuperacao)
+        exclusao = asyncio.create_task(cliente.delete(f"/arquivos/{arquivo_id}"))
+        try:
+            await asyncio.wait_for(iniciou_recuperacao.wait(), timeout=5)
+            assert arquivos_no_disco() == [f"{arquivo_id}.excluindo"]
+            leitura = await asyncio.wait_for(cliente.get(f"/arquivos/{arquivo_id}/pdf"), timeout=5)
+            assert leitura.status_code == 200 and leitura.content == PDF
+        finally:
+            retomar_recuperacao.set()
+            with pytest.raises(RuntimeError, match="falha simulada no commit"):
+                await exclusao
+
+    assert arquivos_no_disco() == [f"{arquivo_id}.pdf"]
+    assert (await cliente.get(f"/arquivos/{arquivo_id}/pdf")).content == PDF
+    assert (await cliente.delete(f"/arquivos/{arquivo_id}")).status_code == 204
+
+
+async def test_exclusao_pendente_e_repetida_pela_limpeza(cliente, monkeypatch):
+    await logar(cliente)
+    arquivo_id = (await enviar(cliente)).json()["id"]
+    pendente = pasta() / f"{arquivo_id}.excluindo"
+    unlink = anyio.Path.unlink
+
+    async def falhar_remocao(caminho, *, missing_ok=False):
+        if caminho.name == pendente.name:
+            raise PermissionError("falha simulada na remoção")
+        await unlink(caminho, missing_ok=missing_ok)
+
+    with monkeypatch.context() as contexto:
+        contexto.setattr(anyio.Path, "unlink", falhar_remocao)
+        resposta = await cliente.delete(f"/arquivos/{arquivo_id}")
+    assert resposta.status_code == 202
+    assert "pendente" in resposta.json()["detail"]
+    assert pendente.read_bytes() == PDF
+    assert (await cliente.get(f"/arquivos/{arquivo_id}/pdf")).status_code == 404
+    assert (await cliente.get("/arquivos")).json()["usado_bytes"] == 0
+
+    concluiu_limpeza = asyncio.Event()
+
+    async def sinalizar_limpeza():
+        await recuperar_exclusoes_incompletas()
+        concluiu_limpeza.set()
+
+    monkeypatch.setattr(retencao, "recuperar_exclusoes_incompletas", sinalizar_limpeza)
+    limpeza = asyncio.create_task(retencao.laco_limpeza())
+    try:
+        await asyncio.wait_for(concluiu_limpeza.wait(), timeout=5)
+    finally:
+        limpeza.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await limpeza
+    assert arquivos_no_disco() == []
+
+
+async def test_inicializacao_reconcilia_exclusoes_incompletas(cliente):
+    await logar(cliente)
+    arquivo_id = (await enviar(cliente)).json()["id"]
+    caminho = pasta() / f"{arquivo_id}.pdf"
+    caminho.rename(caminho.with_suffix(".excluindo"))
+    removido = pasta() / f"{uuid.uuid4()}.excluindo"
+    removido.write_bytes(PDF)
+
+    await recuperar_exclusoes_incompletas()
+
+    assert arquivos_no_disco() == [caminho.name]
+    assert caminho.read_bytes() == PDF
+
+
+async def test_outro_usuario_nao_apaga_o_pdf(novo_cliente):
+    ana = await logar(novo_cliente(), "ana")
+    bruno = await logar(novo_cliente(), "bruno")
+    arquivo_id = (await enviar(ana)).json()["id"]
+
+    alheio = await bruno.delete(f"/arquivos/{arquivo_id}")
+    inexistente = await bruno.delete(f"/arquivos/{uuid.uuid4()}")
+    assert alheio.status_code == inexistente.status_code == 404
+    assert alheio.json() == inexistente.json()
+    assert (await ana.get(f"/arquivos/{arquivo_id}/pdf")).content == PDF
+
+
+async def test_selecao_multipla_so_aceita_arquivos_do_dono(novo_cliente):
+    ana = await logar(novo_cliente(), "ana")
+    bruno = await logar(novo_cliente(), "bruno")
+    primeiro = uuid.UUID((await enviar(ana)).json()["id"])
+    segundo = uuid.UUID((await enviar(ana)).json()["id"])
+    alheio = uuid.UUID((await enviar(bruno)).json()["id"])
+
+    async with SessionLocal() as db:
+        usuario = await db.scalar(select(Usuario).where(Usuario.username == "ana"))
+        solicitados = [segundo, primeiro, segundo]
+        arquivos = await obter_arquivos_do_usuario(db, solicitados, usuario)
+        assert [arquivo.id for arquivo in arquivos] == solicitados
+        assert await obter_arquivos_do_usuario(db, [], usuario) == []
+        for id_invalido in (alheio, uuid.uuid4()):
+            with pytest.raises(HTTPException) as erro:
+                await obter_arquivos_do_usuario(db, [primeiro, id_invalido, segundo], usuario)
+            assert erro.value.status_code == 404
