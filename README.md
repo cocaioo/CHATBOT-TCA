@@ -293,7 +293,7 @@ login respondem `401`.
 As imagens ficam em `dados/imagens_perfil/` (configurável por `DIRETORIO_DADOS`), com nome gerado
 pelo servidor e tipo conferido pelo conteúdo do arquivo.
 
-### Arquivos PDF (RF-002)
+### Arquivos PDF (RF-002 e RF-003)
 
 Todas as rotas exigem login; o arquivo de outro usuário responde `404`, como se não existisse.
 Cada usuário tem uma cota de 500 MB em arquivos (`COTA_USUARIO_BYTES`).
@@ -301,8 +301,15 @@ Cada usuário tem uma cota de 500 MB em arquivos (`COTA_USUARIO_BYTES`).
 | Endpoint | Descrição |
 |---|---|
 | `POST /arquivos?nome=<nome>.pdf` | Envia um PDF de até 50 MB **direto no corpo** (não em multipart). No Swagger, use o botão de escolher arquivo. Devolve `id`, `nome`, `tamanho_bytes` e `enviado_em`. |
+| `GET /arquivos?deslocamento=0` | Lista até 10 PDFs do usuário, do mais recente ao mais antigo. Retorna `arquivos` com os mesmos metadados do upload, `total`, `usado_bytes` e `cota_bytes`. |
 | `GET /arquivos/{id}` | Dados de um PDF. |
 | `GET /arquivos/{id}/pdf` | Abre o PDF no navegador (ou baixa). |
+| `DELETE /arquivos/{id}` | Exclui o PDF e libera espaço na cota. Retorna `204` sem corpo. |
+
+O deslocamento padrão é zero. Para a segunda página, use `deslocamento=10`. O total de arquivos
+e os bytes usados incluem todos os PDFs do usuário. O backend valida seleções múltiplas em
+uma única consulta e retorna `404` se algum PDF estiver ausente ou pertencer a outro usuário.
+Os resumos de documentos são independentes e devem ser mantidos quando o PDF for excluído.
 
 Respostas de erro do envio:
 

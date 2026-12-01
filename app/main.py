@@ -9,13 +9,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .db import engine
+from .db import SessionLocal, engine
 from .llm import criar_llm
 from .monitoramento import coletar_metricas, laco_instancia, laco_metricas
 from .models import Base
 from .retencao import laco_limpeza
 from .rotas import router
-from .rotas_arquivos import remover_envios_incompletos, router as router_arquivos
+from .rotas_arquivos import recuperar_exclusoes_incompletas, remover_envios_incompletos
+from .rotas_arquivos import router as router_arquivos
 from .rotas_auth import router_auth, router_usuarios
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -52,6 +53,8 @@ async def lifespan(app: FastAPI):
         await conexao.run_sync(Base.metadata.create_all)
     app.state.llm = criar_llm()
     await remover_envios_incompletos()
+    async with SessionLocal() as db:
+        await recuperar_exclusoes_incompletas(db)
     limpeza = asyncio.create_task(laco_limpeza())
     app.state.metricas = coletar_metricas(cpu_inicial=True)
     metricas = asyncio.create_task(laco_metricas(app))

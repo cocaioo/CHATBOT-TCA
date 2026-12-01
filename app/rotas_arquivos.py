@@ -1,4 +1,4 @@
-"""Upload e consulta de PDFs (RF-002).
+"""Upload e gerenciamento de PDFs (RF-002 e RF-003).
 
 O PDF vai no corpo da requisição (não em multipart). Assim a rota não declara o arquivo como
 parâmetro, e o FastAPI roda a autenticação ANTES de ler o corpo: sem login, a resposta é 401
@@ -13,6 +13,7 @@ envio exige uma reserva mínima de espaço livre.
 import logging
 import shutil
 import uuid
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Annotated
 
@@ -20,8 +21,9 @@ import anyio
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 from starlette.requests import ClientDisconnect
 
 from .auth import liberar_conexao, obter_usuario_atual
@@ -35,6 +37,7 @@ router = APIRouter(prefix="/arquivos", tags=["Arquivos"])
 ASSINATURA_PDF = b"%PDF-"
 NOME_PADRAO = "documento.pdf"
 MB = 1024 * 1024
+ARQUIVOS_POR_PAGINA = 10
 
 
 class ArquivoSaida(BaseModel):
@@ -44,6 +47,13 @@ class ArquivoSaida(BaseModel):
     nome: str
     tamanho_bytes: int
     enviado_em: datetime
+
+
+class ListaArquivosSaida(BaseModel):
+    arquivos: list[ArquivoSaida]
+    total: int
+    usado_bytes: int
+    cota_bytes: int
 
 
 def _diretorio() -> anyio.Path:
@@ -84,6 +94,10 @@ def _erro_formato() -> HTTPException:
         status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
         detail="O arquivo enviado não é um PDF.",
     )
+
+
+def _erro_arquivo_inexistente() -> HTTPException:
+    return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Arquivo não encontrado.")
 
 
 async def _bytes_usados(db: AsyncSession, usuario_id: uuid.UUID) -> int:
@@ -158,6 +172,36 @@ async def remover_envios_incompletos() -> int:
     return removidos
 
 
+async def _reconciliar_exclusao(db: AsyncSession, arquivo_id: uuid.UUID) -> None:
+    # A linha é travada enquanto o PDF é restaurado, pois outra exclusão pode estar pendente.
+    existe = await db.scalar(select(Arquivo.id).where(Arquivo.id == arquivo_id).with_for_update())
+    caminho = _caminho(arquivo_id)
+    pendente = caminho.with_suffix(".excluindo")
+    if existe is None:
+        await pendente.unlink(missing_ok=True)
+    else:
+        try:
+            await pendente.rename(caminho)
+        except FileNotFoundError:
+            pass
+
+
+async def recuperar_exclusoes_incompletas(db: AsyncSession) -> None:
+    """Reconcilia PDFs renomeados antes de uma interrupção do processo."""
+    if await _diretorio().is_dir():
+        async for pendente in _diretorio().glob("*.excluindo"):
+            try:
+                arquivo_id = uuid.UUID(pendente.stem)
+            except ValueError:
+                continue
+            if pendente != _caminho(arquivo_id).with_suffix(".excluindo"):
+                continue
+            try:
+                await _reconciliar_exclusao(db, arquivo_id)
+            except OSError:
+                logger.exception("Não foi possível recuperar a exclusão do PDF %s", arquivo_id)
+
+
 @router.post(
     "", status_code=status.HTTP_201_CREATED, response_model=ArquivoSaida,
     summary="Enviar um PDF (até 50 MB)",
@@ -212,14 +256,56 @@ async def enviar_pdf(
     return arquivo
 
 
-async def _obter_do_usuario(db: AsyncSession, arquivo_id: uuid.UUID, usuario: Usuario) -> Arquivo:
-    """Arquivo de outro usuário responde 404, como se não existisse (não revela que existe)."""
-    arquivo = await db.scalar(
-        select(Arquivo).where(Arquivo.id == arquivo_id, Arquivo.usuario_id == usuario.id)
+async def obter_arquivos_do_usuario(
+    db: AsyncSession, arquivo_ids: Sequence[uuid.UUID], usuario: Usuario, *, travar_para_leitura: bool = False,
+) -> list[Arquivo]:
+    """Resolve toda a seleção na ordem recebida ou responde 404 se faltar algum PDF."""
+    if not arquivo_ids:
+        return []
+
+    consulta = select(Arquivo).where(Arquivo.id.in_(arquivo_ids), Arquivo.usuario_id == usuario.id)
+    if travar_para_leitura:
+        consulta = consulta.with_for_update(read=True)
+    arquivos = await db.scalars(consulta)
+    por_id = {arquivo.id: arquivo for arquivo in arquivos}
+    try:
+        return [por_id[arquivo_id] for arquivo_id in arquivo_ids]
+    except KeyError:
+        raise _erro_arquivo_inexistente() from None
+
+
+@router.get(
+    "", response_model=ListaArquivosSaida, summary="Listar os PDFs do usuário",
+    responses={401: {"description": "Sem login"}},
+)
+async def listar_arquivos(
+    deslocamento: Annotated[int, Query(ge=0, le=2**63 - 1, description="Quantidade de arquivos a pular")] = 0,
+    usuario: Usuario = Depends(obter_usuario_atual),
+    db: AsyncSession = Depends(obter_db),
+):
+    do_usuario = Arquivo.usuario_id == usuario.id
+    totais = select(
+        func.count().label("total"), func.coalesce(func.sum(Arquivo.tamanho_bytes), 0).label("usado_bytes")
+    ).where(do_usuario).subquery()
+    pagina = (
+        select(Arquivo).where(do_usuario).order_by(Arquivo.enviado_em.desc(), Arquivo.id.desc())
+        .limit(ARQUIVOS_POR_PAGINA).offset(deslocamento).subquery()
     )
-    if arquivo is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Arquivo não encontrado.")
-    return arquivo
+    arquivo = aliased(Arquivo, pagina)
+    # O LEFT JOIN mantém os totais em páginas vazias e lê a cota na mesma consulta da página.
+    resultado = await db.execute(
+        select(arquivo, totais.c.total, totais.c.usado_bytes)
+        .select_from(totais.outerjoin(pagina, true()))
+        .order_by(arquivo.enviado_em.desc(), arquivo.id.desc())
+    )
+    linhas = resultado.all()
+    _, total, usado_bytes = linhas[0]
+    return {
+        "arquivos": [item for item, _, _ in linhas if item is not None],
+        "total": total,
+        "usado_bytes": usado_bytes,
+        "cota_bytes": config.cota_usuario_bytes,
+    }
 
 
 @router.get(
@@ -231,7 +317,8 @@ async def consultar_arquivo(
     usuario: Usuario = Depends(obter_usuario_atual),
     db: AsyncSession = Depends(obter_db),
 ):
-    return await _obter_do_usuario(db, arquivo_id, usuario)
+    arquivo, = await obter_arquivos_do_usuario(db, [arquivo_id], usuario)
+    return arquivo
 
 
 @router.get(
@@ -243,10 +330,11 @@ async def baixar_arquivo(
     usuario: Usuario = Depends(obter_usuario_atual),
     db: AsyncSession = Depends(obter_db),
 ):
-    arquivo = await _obter_do_usuario(db, arquivo_id, usuario)
+    # A exclusão espera o FileResponse terminar de ler, com a sessão aberta até o fim da resposta.
+    arquivo, = await obter_arquivos_do_usuario(db, [arquivo_id], usuario, travar_para_leitura=True)
     caminho = _caminho(arquivo.id)
     if not await caminho.is_file():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Arquivo não encontrado.")
+        raise _erro_arquivo_inexistente()
     return FileResponse(
         str(caminho),
         media_type="application/pdf",
@@ -254,3 +342,43 @@ async def baixar_arquivo(
         content_disposition_type="inline",  # o navegador abre o PDF em vez de baixar
         headers={"Cache-Control": "private, no-cache", "X-Content-Type-Options": "nosniff"},
     )
+
+
+@router.delete(
+    "/{arquivo_id}", status_code=status.HTTP_204_NO_CONTENT, summary="Excluir um PDF do usuário",
+    responses={401: {"description": "Sem login"}, 404: {"description": "Arquivo inexistente ou de outro usuário"}},
+)
+async def excluir_arquivo(
+    arquivo_id: uuid.UUID,
+    usuario: Usuario = Depends(obter_usuario_atual),
+    db: AsyncSession = Depends(obter_db),
+) -> None:
+    removido = await db.scalar(
+        delete(Arquivo).where(Arquivo.id == arquivo_id, Arquivo.usuario_id == usuario.id).returning(Arquivo.id)
+    )
+    if removido is None:
+        raise _erro_arquivo_inexistente()
+
+    caminho = _caminho(arquivo_id)
+    pendente = caminho.with_suffix(".excluindo")
+    with anyio.CancelScope(shield=True):
+        # Renomeia antes do commit para poder restaurar o PDF se a transação falhar.
+        try:
+            await caminho.rename(pendente)
+        except FileNotFoundError:
+            pass  # O registro ainda pode ser removido para liberar a cota.
+
+        try:
+            await db.commit()
+        except BaseException:
+            try:
+                await db.rollback()
+                await _reconciliar_exclusao(db, arquivo_id)
+            except Exception:
+                logger.exception("Não foi possível recuperar a exclusão do PDF %s", arquivo_id)
+            raise
+
+        try:
+            await pendente.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("PDF %s pendente de remoção do disco na próxima inicialização", arquivo_id)
