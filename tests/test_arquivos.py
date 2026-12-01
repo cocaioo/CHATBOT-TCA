@@ -4,11 +4,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+import anyio
 import pytest
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import retencao, rotas_arquivos
 from app.config import config
 from app.db import SessionLocal
 from app.main import app
@@ -392,18 +394,72 @@ async def test_exclusao_remove_pdf_e_libera_cota(cliente, monkeypatch):
 async def test_exclusao_restaura_pdf_se_commit_falhar(cliente, monkeypatch):
     await logar(cliente)
     arquivo_id = (await enviar(cliente)).json()["id"]
+    iniciou_recuperacao = asyncio.Event()
+    retomar_recuperacao = asyncio.Event()
+    reconciliar = rotas_arquivos._reconciliar_exclusao
 
     async def falhar_commit(self):
         raise RuntimeError("falha simulada no commit")
 
+    async def pausar_recuperacao(db, arquivo_id):
+        iniciou_recuperacao.set()
+        await retomar_recuperacao.wait()
+        await reconciliar(db, arquivo_id)
+
     with monkeypatch.context() as contexto:
         contexto.setattr(AsyncSession, "commit", falhar_commit)
-        with pytest.raises(RuntimeError, match="falha simulada no commit"):
-            await cliente.delete(f"/arquivos/{arquivo_id}")
+        contexto.setattr(rotas_arquivos, "_reconciliar_exclusao", pausar_recuperacao)
+        exclusao = asyncio.create_task(cliente.delete(f"/arquivos/{arquivo_id}"))
+        try:
+            await asyncio.wait_for(iniciou_recuperacao.wait(), timeout=5)
+            assert arquivos_no_disco() == [f"{arquivo_id}.excluindo"]
+            leitura = await asyncio.wait_for(cliente.get(f"/arquivos/{arquivo_id}/pdf"), timeout=5)
+            assert leitura.status_code == 200 and leitura.content == PDF
+        finally:
+            retomar_recuperacao.set()
+            with pytest.raises(RuntimeError, match="falha simulada no commit"):
+                await exclusao
 
     assert arquivos_no_disco() == [f"{arquivo_id}.pdf"]
     assert (await cliente.get(f"/arquivos/{arquivo_id}/pdf")).content == PDF
     assert (await cliente.delete(f"/arquivos/{arquivo_id}")).status_code == 204
+
+
+async def test_exclusao_pendente_e_repetida_pela_limpeza(cliente, monkeypatch):
+    await logar(cliente)
+    arquivo_id = (await enviar(cliente)).json()["id"]
+    pendente = pasta() / f"{arquivo_id}.excluindo"
+    unlink = anyio.Path.unlink
+
+    async def falhar_remocao(caminho, *, missing_ok=False):
+        if caminho.name == pendente.name:
+            raise PermissionError("falha simulada na remoção")
+        await unlink(caminho, missing_ok=missing_ok)
+
+    with monkeypatch.context() as contexto:
+        contexto.setattr(anyio.Path, "unlink", falhar_remocao)
+        resposta = await cliente.delete(f"/arquivos/{arquivo_id}")
+    assert resposta.status_code == 202
+    assert "pendente" in resposta.json()["detail"]
+    assert pendente.read_bytes() == PDF
+    assert (await cliente.get(f"/arquivos/{arquivo_id}/pdf")).status_code == 404
+    assert (await cliente.get("/arquivos")).json()["usado_bytes"] == 0
+
+    concluiu_limpeza = asyncio.Event()
+
+    async def sinalizar_limpeza():
+        await recuperar_exclusoes_incompletas()
+        concluiu_limpeza.set()
+
+    monkeypatch.setattr(retencao, "recuperar_exclusoes_incompletas", sinalizar_limpeza)
+    limpeza = asyncio.create_task(retencao.laco_limpeza())
+    try:
+        await asyncio.wait_for(concluiu_limpeza.wait(), timeout=5)
+    finally:
+        limpeza.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await limpeza
+    assert arquivos_no_disco() == []
 
 
 async def test_inicializacao_reconcilia_exclusoes_incompletas(cliente):
@@ -414,8 +470,7 @@ async def test_inicializacao_reconcilia_exclusoes_incompletas(cliente):
     removido = pasta() / f"{uuid.uuid4()}.excluindo"
     removido.write_bytes(PDF)
 
-    async with SessionLocal() as db:
-        await recuperar_exclusoes_incompletas(db)
+    await recuperar_exclusoes_incompletas()
 
     assert arquivos_no_disco() == [caminho.name]
     assert caminho.read_bytes() == PDF

@@ -19,7 +19,7 @@ from typing import Annotated
 
 import anyio
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import delete, func, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,7 +28,7 @@ from starlette.requests import ClientDisconnect
 
 from .auth import liberar_conexao, obter_usuario_atual
 from .config import config
-from .db import obter_db
+from .db import SessionLocal, obter_db
 from .models import Arquivo, Usuario
 
 logger = logging.getLogger(__name__)
@@ -186,8 +186,8 @@ async def _reconciliar_exclusao(db: AsyncSession, arquivo_id: uuid.UUID) -> None
             pass
 
 
-async def recuperar_exclusoes_incompletas(db: AsyncSession) -> None:
-    """Reconcilia PDFs renomeados antes de uma interrupção do processo."""
+async def recuperar_exclusoes_incompletas() -> None:
+    """Conclui ou desfaz exclusões pendentes conforme o estado no banco."""
     if await _diretorio().is_dir():
         async for pendente in _diretorio().glob("*.excluindo"):
             try:
@@ -197,7 +197,8 @@ async def recuperar_exclusoes_incompletas(db: AsyncSession) -> None:
             if pendente != _caminho(arquivo_id).with_suffix(".excluindo"):
                 continue
             try:
-                await _reconciliar_exclusao(db, arquivo_id)
+                async with SessionLocal() as db:
+                    await _reconciliar_exclusao(db, arquivo_id)
             except OSError:
                 logger.exception("Não foi possível recuperar a exclusão do PDF %s", arquivo_id)
 
@@ -334,7 +335,10 @@ async def baixar_arquivo(
     arquivo, = await obter_arquivos_do_usuario(db, [arquivo_id], usuario, travar_para_leitura=True)
     caminho = _caminho(arquivo.id)
     if not await caminho.is_file():
-        raise _erro_arquivo_inexistente()
+        # Se o registro sobreviveu ao rollback, o PDF pode ainda estar com o nome temporário.
+        caminho = caminho.with_suffix(".excluindo")
+        if not await caminho.is_file():
+            raise _erro_arquivo_inexistente()
     return FileResponse(
         str(caminho),
         media_type="application/pdf",
@@ -346,13 +350,17 @@ async def baixar_arquivo(
 
 @router.delete(
     "/{arquivo_id}", status_code=status.HTTP_204_NO_CONTENT, summary="Excluir um PDF do usuário",
-    responses={401: {"description": "Sem login"}, 404: {"description": "Arquivo inexistente ou de outro usuário"}},
+    responses={
+        202: {"description": "PDF removido da conta, com remoção física pendente"},
+        401: {"description": "Sem login"},
+        404: {"description": "Arquivo inexistente ou de outro usuário"},
+    },
 )
 async def excluir_arquivo(
     arquivo_id: uuid.UUID,
     usuario: Usuario = Depends(obter_usuario_atual),
     db: AsyncSession = Depends(obter_db),
-) -> None:
+) -> Response:
     removido = await db.scalar(
         delete(Arquivo).where(Arquivo.id == arquivo_id, Arquivo.usuario_id == usuario.id).returning(Arquivo.id)
     )
@@ -381,4 +389,9 @@ async def excluir_arquivo(
         try:
             await pendente.unlink(missing_ok=True)
         except OSError:
-            logger.exception("PDF %s pendente de remoção do disco na próxima inicialização", arquivo_id)
+            logger.exception("PDF %s pendente de remoção na próxima limpeza", arquivo_id)
+            return JSONResponse(
+                status_code=status.HTTP_202_ACCEPTED,
+                content={"detail": "PDF removido da conta. A remoção do disco está pendente."},
+            )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

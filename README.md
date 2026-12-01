@@ -304,7 +304,7 @@ Cada usuário tem uma cota de 500 MB em arquivos (`COTA_USUARIO_BYTES`).
 | `GET /arquivos?deslocamento=0` | Lista até 10 PDFs do usuário, do mais recente ao mais antigo. Retorna `arquivos` com os mesmos metadados do upload, `total`, `usado_bytes` e `cota_bytes`. |
 | `GET /arquivos/{id}` | Dados de um PDF. |
 | `GET /arquivos/{id}/pdf` | Abre o PDF no navegador (ou baixa). |
-| `DELETE /arquivos/{id}` | Exclui o PDF e libera espaço na cota. Retorna `204` sem corpo. |
+| `DELETE /arquivos/{id}` | Exclui o PDF e libera espaço na cota. Retorna `204` sem corpo quando concluído, ou `202` se o PDF saiu da conta e ainda aguarda remoção do disco. A rotina de limpeza tenta novamente. |
 
 O deslocamento padrão é zero. Para a segunda página, use `deslocamento=10`. O total de arquivos
 e os bytes usados incluem todos os PDFs do usuário. O backend valida seleções múltiplas em
