@@ -35,7 +35,9 @@ requisição; no Swagger, use o botão de escolher arquivo. O tipo é conferido 
 Cada usuário tem uma cota de 500 MB em arquivos.
 
 **Resumos:** `POST /resumos/arquivo` com `{"arquivo_id": "..."}` extrai o texto do PDF, gera o
-resumo com o modelo e o guarda. O resumo continua disponível mesmo depois que o PDF é excluído.
+resumo com o modelo e o guarda. `POST /resumos/integrado` com `{"arquivo_ids": [...]}` (de 2 a 10
+PDFs) gera um único resumo consolidado. O resumo continua disponível mesmo depois que os PDFs são
+excluídos.
 
 **Sessão:** cada cliente tem uma única conversa, identificada por um cookie de sessão
 (`HttpOnly`, válido por 1 hora sem atividade). Pelo Swagger, o navegador guarda e envia o
