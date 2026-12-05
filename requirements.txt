@@ -9,3 +9,6 @@ psutil==7.2.2
 argon2-cffi==25.1.0
 email-validator==2.4.0
 python-multipart==0.0.34
+pypdf==7.2.0
+# Usado pelo pypdf para abrir PDFs com criptografia AES
+cryptography==50.0.2

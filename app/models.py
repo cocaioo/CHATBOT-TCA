@@ -1,9 +1,9 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, String, Text, func
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, SmallInteger, String, Text, func
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
 class Base(DeclarativeBase):
@@ -80,3 +80,38 @@ class Arquivo(Base):
     nome: Mapped[str] = mapped_column(String(255))
     tamanho_bytes: Mapped[int] = mapped_column(BigInteger)
     enviado_em: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Resumo(Base):
+    """Resumo gerado pelo modelo a partir de um ou mais PDFs (RF-004 e RF-005)."""
+
+    __tablename__ = "resumos"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    usuario_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("usuarios.id", ondelete="CASCADE"), index=True
+    )
+    conteudo: Mapped[str] = mapped_column(Text)
+    # Verdadeiro se só o início do texto extraído coube no limite enviado ao modelo
+    entrada_truncada: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    criado_em: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    origens: Mapped[list["ResumoArquivo"]] = relationship(
+        order_by="ResumoArquivo.posicao", lazy="selectin", cascade="all, delete-orphan"
+    )
+
+
+class ResumoArquivo(Base):
+    """PDF de origem de um resumo. O nome é copiado para o resumo continuar legível depois
+    que o PDF for excluído; nesse caso, `arquivo_id` vira NULL."""
+
+    __tablename__ = "resumos_arquivos"
+
+    resumo_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("resumos.id", ondelete="CASCADE"), primary_key=True
+    )
+    posicao: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
+    arquivo_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("arquivos.id", ondelete="SET NULL"), index=True
+    )
+    nome: Mapped[str] = mapped_column(String(255))
