@@ -43,6 +43,8 @@ class Config(BaseSettings):
     # Resumo de documentos (RF-004): limites da extração de texto, para proteger a memória
     # da t3.micro e o tamanho da entrada enviada ao modelo
     resumo_max_paginas: int = 300
+    # Resumo integrado (RF-005): PDFs por seleção; os limites abaixo valem para a seleção inteira
+    resumo_max_arquivos: int = 10
     resumo_max_caracteres: int = 400_000
     # Tempo máximo de extração, conferido entre as páginas; o que já foi lido é resumido
     resumo_extracao_max_segundos: float = 30

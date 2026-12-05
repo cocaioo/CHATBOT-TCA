@@ -241,8 +241,9 @@ Todas são lidas do `.env` (ou de variáveis de ambiente).
 | `LLM_TIMEOUT_SEGUNDOS` | `90` | Tempo máximo de espera pelo modelo |
 | `PROMPT_SISTEMA` | assistente em português | Instrução de sistema enviada ao modelo |
 | `RESUMO_MAX_PAGINAS` | `300` | Páginas do PDF lidas para gerar um resumo |
-| `RESUMO_MAX_CARACTERES` | `400000` | Caracteres do texto extraído enviados ao modelo |
-| `RESUMO_EXTRACAO_MAX_SEGUNDOS` | `30` | Tempo máximo de extração do texto; o que já foi lido é resumido |
+| `RESUMO_MAX_ARQUIVOS` | `10` | PDFs por resumo integrado |
+| `RESUMO_MAX_CARACTERES` | `400000` | Caracteres do texto extraído enviados ao modelo (por resumo, somando todos os PDFs) |
+| `RESUMO_EXTRACAO_MAX_SEGUNDOS` | `30` | Tempo máximo de extração do texto, por resumo; o que já foi lido é resumido |
 | `EXTRACAO_PDF_SIMULTANEAS` | `2` | Extrações de texto de PDF ao mesmo tempo; as demais esperam |
 
 ## 7. Referência da API
@@ -332,24 +333,49 @@ Por que no corpo e não em multipart: com multipart (`UploadFile`), o FastAPI re
 inteiro antes de conferir o login. Com o PDF no corpo, a rota confere o login primeiro e depois
 lê o envio em pedaços, gravando direto no disco e parando assim que passa de 50 MB.
 
-### Resumos (RF-004)
+### Resumos (RF-004 e RF-005)
 
 Todas as rotas exigem login; o resumo ou o PDF de outro usuário responde `404`.
 
 | Endpoint | Descrição |
 |---|---|
 | `POST /resumos/arquivo` | `{"arquivo_id": "<id do PDF>"}`. Extrai o texto do PDF, gera o resumo com o modelo e o guarda. Responde `201` com o resumo. Pode levar alguns segundos. |
+| `POST /resumos/integrado` | `{"arquivo_ids": ["<id 1>", "<id 2>", ...]}`, de 2 a 10 PDFs sem repetição. Gera um único resumo consolidado, que indica de qual documento vem cada informação e aponta concordâncias e diferenças entre eles. Responde `201` com o resumo. |
 | `GET /resumos?deslocamento=0` | Lista até 10 resumos do usuário, do mais recente ao mais antigo, com `resumos` e `total`. |
 | `GET /resumos/{id}` | Um resumo. |
 | `DELETE /resumos/{id}` | Exclui o resumo (`204`). O PDF de origem não é afetado. |
 
 Cada resumo tem `id`, `conteudo` (Markdown), `entrada_truncada`, `criado_em` e `origens`, a lista
-de PDFs de origem com `arquivo_id` e `nome`. O nome do PDF fica guardado no resumo: se o PDF for
-excluído, o resumo continua disponível, com `arquivo_id` igual a `null`.
+de PDFs de origem com `arquivo_id` e `nome`, na ordem da seleção (um item no resumo simples,
+vários no integrado). O nome de cada PDF fica guardado no resumo: se um PDF for excluído, o
+resumo continua disponível, com `arquivo_id` igual a `null` naquela origem.
+
+Exemplo de resumo integrado:
+
+```bash
+curl -b cookies.txt -X POST https://13.58.162.232/resumos/integrado   -H "Content-Type: application/json"   -d '{"arquivo_ids": ["3f2c...", "9a41..."]}'
+```
+
+```json
+{
+  "id": "c0d1...",
+  "conteudo": "Os dois relatórios tratam de ...",
+  "entrada_truncada": false,
+  "criado_em": "2026-12-05T13:20:00Z",
+  "origens": [
+    {"arquivo_id": "3f2c...", "nome": "vendas.pdf"},
+    {"arquivo_id": "9a41...", "nome": "custos.pdf"}
+  ]
+}
+```
 
 O texto é extraído das primeiras 300 páginas, até 400 mil caracteres e por até 30 segundos
 (`RESUMO_MAX_PAGINAS`, `RESUMO_MAX_CARACTERES` e `RESUMO_EXTRACAO_MAX_SEGUNDOS`). Se o documento
-passar disso, só o início é resumido e `entrada_truncada` vem `true`. A extração roda fora do
+passar disso, só o início é resumido e `entrada_truncada` vem `true`. No resumo integrado, os
+limites de caracteres e de tempo valem para a seleção inteira (até 10 PDFs, `RESUMO_MAX_ARQUIVOS`):
+os PDFs são lidos um de cada vez, cada um recebe uma parte igual do que sobrou, e o que um PDF
+curto não usa fica para os seguintes. Assim, o tempo de resposta e o custo da chamada ao modelo
+não crescem com o número de arquivos. A extração roda fora do
 event loop, com no máximo duas ao mesmo tempo. O PDF só fica travado enquanto é lido do disco:
 durante a extração e a geração, ele pode ser excluído normalmente.
 
@@ -357,8 +383,8 @@ Respostas de erro da geração:
 
 | Código | Motivo |
 |---|---|
-| `404` | PDF inexistente ou de outro usuário. |
-| `422` | PDF sem texto extraível (por exemplo, digitalizado como imagem), corrompido ou protegido por senha. |
+| `404` | PDF inexistente ou de outro usuário (no integrado, basta um da lista). |
+| `422` | PDF sem texto extraível (por exemplo, digitalizado como imagem), corrompido ou protegido por senha; no integrado, a mensagem começa com o nome do PDF. Também para seleção inválida no integrado: vazia, com um só PDF, com mais de 10 ou com repetidos. |
 | `502` | O modelo falhou ou devolveu uma resposta vazia. Nada é guardado. |
 | `504` | O modelo não respondeu em `LLM_TIMEOUT_SEGUNDOS`. Nada é guardado. |
 
@@ -486,7 +512,7 @@ O nginx barra abusos antes de a requisição chegar ao Python:
        proxy_pass http://127.0.0.1:8000;
    }
 
-   location = /resumos/arquivo {
+   location ~ ^/resumos/(arquivo|integrado)$ {
        limit_req zone=resumo burst=5 nodelay;
        proxy_read_timeout 180s;      # fila de extração + extração (até 30 s) + modelo
                                      # (até 90 s); o padrão do nginx (60 s) cortaria antes
