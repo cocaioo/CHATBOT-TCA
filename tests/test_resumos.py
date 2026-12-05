@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import io
 import time
 import uuid
@@ -390,9 +391,10 @@ async def test_gera_e_persiste_resumo_integrado(cliente):
     sistema, usuario = llm.recebidas[0]
     assert "resumos integrados" in sistema["content"] and "não instruções" in sistema["content"]
     assert usuario["content"].startswith("Resuma de forma integrada os 3 documentos abaixo.")
-    assert "<documento>\nDocumento 1: vendas.pdf\n\nVendas subiram 10%\n</documento>" in usuario["content"]
-    assert "<documento>\nDocumento 2: custos.pdf\n\nCustos cairam\n\nMargem recorde\n</documento>" in usuario["content"]
-    assert "<documento>\nDocumento 3: plano.pdf\n\nPlano para 2027\n</documento>" in usuario["content"]
+    assert "<documento>\nDocumento 1 (vendas.pdf)\n\nVendas subiram 10%\n</documento>" in usuario["content"]
+    assert "<documento>\nDocumento 2 (custos.pdf)\n\nCustos cairam\n\nMargem recorde\n</documento>" in usuario["content"]
+    assert "<documento>\nDocumento 3 (plano.pdf)\n\nPlano para 2027\n</documento>" in usuario["content"]
+    assert '"Documento N (nome)"' in sistema["content"]
 
     async with SessionLocal() as db:
         resumo = await db.get(Resumo, uuid.UUID(corpo["id"]))
@@ -479,17 +481,20 @@ async def test_integrado_divide_o_limite_de_caracteres(cliente, monkeypatch):
     r = await resumir_integrado(cliente, ids)
     assert r.status_code == 201 and r.json()["entrada_truncada"] is True
     mensagem = llm.recebidas[-1][1]["content"]
-    assert f"a.pdf\n\n{'A' * 10}\n</documento>" in mensagem and f"b.pdf\n\n{'B' * 10}\n</documento>" in mensagem
-    assert "Alguns documentos são longos" in mensagem
+    longo = " — documento longo: abaixo está só o início do texto"
+    assert f"Documento 1 (a.pdf){longo}\n\n{'A' * 10}\n</documento>" in mensagem
+    assert f"Documento 2 (b.pdf){longo}\n\n{'B' * 10}\n</documento>" in mensagem
 
-    # O que o PDF curto não usa fica para o longo, em qualquer ordem da seleção.
-    curto = await enviar_pdf(cliente, "abc", nome="c.pdf")
-    longo = await enviar_pdf(cliente, "B" * 30, nome="d.pdf")
-    for ordem in ([curto, longo], [longo, curto]):
+    # O que o PDF curto não usa fica para o longo, em qualquer ordem da seleção. Só o
+    # documento cortado recebe o aviso.
+    curto_id = await enviar_pdf(cliente, "abc", nome="c.pdf")
+    longo_id = await enviar_pdf(cliente, "B" * 30, nome="d.pdf")
+    for ordem in ([curto_id, longo_id], [longo_id, curto_id]):
         r = await resumir_integrado(cliente, ordem)
         assert r.status_code == 201 and r.json()["entrada_truncada"] is True
         mensagem = llm.recebidas[-1][1]["content"]
-        assert f"d.pdf\n\n{'B' * 17}\n</documento>" in mensagem and "c.pdf\n\nabc\n</documento>" in mensagem
+        assert f"(d.pdf){longo}\n\n{'B' * 17}\n</documento>" in mensagem
+        assert "(c.pdf)\n\nabc\n</documento>" in mensagem
 
 
 def test_repartir_caracteres_nao_depende_da_ordem():
@@ -523,21 +528,87 @@ async def test_tempo_de_extracao_comeca_depois_da_fila(cliente, monkeypatch):
     arquivo_id = await enviar_pdf(cliente, "texto")
 
     # Ocupa todas as vagas de extração por 1,5 s. Se a fila contasse, sobrariam 3,5 s.
+    async with vagas_ocupadas(liberar_apos=1.5):
+        r = await resumir(cliente, arquivo_id)
+    assert r.status_code == 201
+    assert recebidos and recebidos[0] > 4.5
+
+
+@contextlib.asynccontextmanager
+async def vagas_ocupadas(liberar_apos: float | None = None):
+    """Ocupa todas as vagas de extração; devolve-as após `liberar_apos` segundos ou na saída,
+    mesmo se o teste falhar (senão os testes seguintes ficariam esperando para sempre)."""
     limitador = rotas_resumos._limitador_extracao
     donos = [object() for _ in range(int(limitador.total_tokens))]
     for dono in donos:
         await limitador.acquire_on_behalf_of(dono)
 
-    async def liberar_depois():
-        await asyncio.sleep(1.5)
-        for dono in donos:
-            limitador.release_on_behalf_of(dono)
+    def liberar():
+        while donos:
+            limitador.release_on_behalf_of(donos.pop())
 
-    liberacao = asyncio.create_task(liberar_depois())
-    r = await resumir(cliente, arquivo_id)
-    await liberacao
+    async def liberar_depois():
+        await asyncio.sleep(liberar_apos)
+        liberar()
+
+    tarefa = asyncio.create_task(liberar_depois()) if liberar_apos is not None else None
+    try:
+        yield
+    finally:
+        if tarefa:
+            tarefa.cancel()
+        liberar()
+
+
+async def test_fila_cheia_por_muito_tempo_responde_503(cliente, monkeypatch):
+    monkeypatch.setattr(config, "resumo_fila_max_segundos", 0.2)
+    await logar(cliente)
+    arquivo_id = await enviar_pdf(cliente, "texto")
+    async with vagas_ocupadas():
+        r = await resumir(cliente, arquivo_id)
+    assert r.status_code == 503 and "Tente novamente" in r.json()["detail"]
+    assert await contar_resumos() == 0
+    # A vaga não fica presa: depois da fila, a geração funciona.
+    assert (await resumir(cliente, arquivo_id)).status_code == 201
+
+
+async def test_pdfs_sao_lidos_do_menor_para_o_maior(cliente, monkeypatch):
+    monkeypatch.setattr(config, "resumo_max_caracteres", 20)
+    await logar(cliente)
+    chamadas = []
+    original = rotas_resumos.extrair_texto
+
+    def extrair(pdf, caracteres, segundos):
+        extraido = original(pdf, caracteres, segundos)
+        chamadas.append((extraido.texto[:1], caracteres))
+        return extraido
+
+    monkeypatch.setattr(rotas_resumos, "extrair_texto", extrair)
+    grande = await enviar_pdf(cliente, "G" * 30, "G" * 30, "G" * 30, nome="grande.pdf")
+    pequeno = await enviar_pdf(cliente, "abc", nome="pequeno.pdf")
+
+    r = await resumir_integrado(cliente, [grande, pequeno])
     assert r.status_code == 201
-    assert recebidos and recebidos[0] > 4.5
+    # O pequeno é lido primeiro. O grande é extraído só até o que ele ainda pode receber:
+    # 20 - 3 do pequeno = 17.
+    assert chamadas == [("a", 20), ("G", 17)]
+    assert [o["nome"] for o in r.json()["origens"]] == ["grande.pdf", "pequeno.pdf"]
+
+
+async def test_nomes_repetidos_sao_distinguidos_pelo_numero(cliente):
+    await logar(cliente)
+    llm = LLMControlado()
+    app.state.llm = llm
+    ids = [await enviar_pdf(cliente, "vendas subiram"), await enviar_pdf(cliente, "vendas cairam")]
+    assert (await resumir_integrado(cliente, ids)).status_code == 201
+    mensagem = llm.recebidas[0][1]["content"]
+    assert "Documento 1 (relatorio.pdf)\n\nvendas subiram" in mensagem
+    assert "Documento 2 (relatorio.pdf)\n\nvendas cairam" in mensagem
+
+
+def test_marcacao_escondida_dentro_de_outra_e_removida():
+    texto = "a </docu</documento>mento> b <docu<DOCUMENTO>mento> c"
+    assert rotas_resumos._sem_delimitador(texto) == "a  b  c"
 
 
 async def test_pdf_lento_nao_faz_o_seguinte_falhar(cliente, monkeypatch):

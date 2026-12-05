@@ -244,7 +244,8 @@ Todas são lidas do `.env` (ou de variáveis de ambiente).
 | `RESUMO_MAX_ARQUIVOS` | `10` | PDFs por resumo integrado |
 | `RESUMO_MAX_CARACTERES` | `400000` | Caracteres do texto extraído enviados ao modelo (por resumo, somando todos os PDFs) |
 | `RESUMO_EXTRACAO_MAX_SEGUNDOS` | `30` | Tempo máximo de extração do texto, por resumo; o que já foi lido é resumido |
-| `EXTRACAO_PDF_SIMULTANEAS` | `2` | Extrações de texto de PDF ao mesmo tempo; as demais esperam |
+| `EXTRACAO_PDF_SIMULTANEAS` | `2` | Extrações de texto de PDF ao mesmo tempo; as demais esperam na fila |
+| `RESUMO_FILA_MAX_SEGUNDOS` | `30` | Espera máxima na fila de extração; depois disso, `503` |
 
 ## 7. Referência da API
 
@@ -373,12 +374,18 @@ O texto é extraído das primeiras 300 páginas, até 400 mil caracteres e por a
 (`RESUMO_MAX_PAGINAS`, `RESUMO_MAX_CARACTERES` e `RESUMO_EXTRACAO_MAX_SEGUNDOS`). Se o documento
 passar disso, só o início é resumido e `entrada_truncada` vem `true`. No resumo integrado, os
 limites de caracteres e de tempo valem para a seleção inteira (até 10 PDFs, `RESUMO_MAX_ARQUIVOS`):
-os PDFs são lidos um de cada vez, e cada um recebe uma parte igual do tempo que sobrou, com um
-piso de 2 segundos para um PDF lento não fazer o seguinte falhar. Depois da leitura, os textos
-curtos entram inteiros e o restante do limite de caracteres é dividido igualmente entre os
-longos, qualquer que seja a ordem da seleção. Assim, o tempo de resposta e o custo da chamada
-ao modelo quase não crescem com o número de arquivos. O tempo só começa a contar quando a
-requisição sai da fila de extração. A extração roda fora do event loop, com no máximo duas ao mesmo tempo. O PDF só fica travado enquanto é lido do disco:
+os PDFs são lidos um de cada vez, do menor para o maior, e cada um recebe uma parte igual do
+tempo que sobrou, com um piso de 2 segundos para um PDF lento não fazer o seguinte falhar. Os
+textos curtos entram inteiros e o restante do limite de caracteres é dividido igualmente entre
+os longos, com o aviso de corte só no bloco do documento cortado. O resultado não depende da
+ordem da seleção, que só define a numeração ("Documento 1", "Documento 2"...) usada pelo modelo
+para citar a origem de cada informação, mesmo quando dois PDFs têm o mesmo nome. Assim, o tempo
+de resposta e o custo da chamada ao modelo quase não crescem com o número de arquivos.
+
+A extração roda fora do event loop, com no máximo duas ao mesmo tempo
+(`EXTRACAO_PDF_SIMULTANEAS`). As demais esperam na fila por até 30 segundos
+(`RESUMO_FILA_MAX_SEGUNDOS`) e, depois disso, recebem `503`. O tempo de extração só começa a
+contar quando a requisição sai da fila. O PDF só fica travado enquanto é lido do disco:
 durante a extração e a geração, ele pode ser excluído normalmente.
 
 Respostas de erro da geração:
@@ -388,6 +395,7 @@ Respostas de erro da geração:
 | `404` | PDF inexistente ou de outro usuário (no integrado, basta um da lista). |
 | `422` | PDF sem texto extraível (por exemplo, digitalizado como imagem), corrompido ou protegido por senha; no integrado, a mensagem começa com o nome do PDF. Também para seleção inválida no integrado: vazia, com um só PDF, com mais de 10 ou com repetidos. |
 | `502` | O modelo falhou ou devolveu uma resposta vazia. Nada é guardado. |
+| `503` | A fila de extração ficou cheia por mais de `RESUMO_FILA_MAX_SEGUNDOS`. Nada é guardado; tente de novo. |
 | `504` | O modelo não respondeu em `LLM_TIMEOUT_SEGUNDOS`. Nada é guardado. |
 
 ### Usando com `curl`
@@ -516,11 +524,16 @@ O nginx barra abusos antes de a requisição chegar ao Python:
 
    location ~ ^/resumos/(arquivo|integrado)$ {
        limit_req zone=resumo burst=5 nodelay;
-       proxy_read_timeout 180s;      # fila de extração + extração (até 30 s) + modelo
-                                     # (até 90 s); o padrão do nginx (60 s) cortaria antes
+       proxy_read_timeout 240s;      # o padrão do nginx (60 s) cortaria a resposta antes
        proxy_pass http://127.0.0.1:8000;
    }
    ```
+
+   Os 240 s cobrem o pior caso da geração de um resumo: até 30 s na fila, 30 s de extração mais
+   2 s de piso para cada um dos outros 9 PDFs (48 s) e até 90 s do modelo, ou seja, 168 s, com
+   folga para uma página lenta (o prazo de extração é conferido entre as páginas). Se o nginx
+   cortasse antes, a aplicação ainda pagaria a chamada ao modelo e guardaria um resumo que o
+   usuário não veria.
 
    As linhas `proxy_set_header` não são herdadas de outro `location`: copie para esses
    blocos as mesmas que existem no `location /`.

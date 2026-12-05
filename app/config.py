@@ -49,8 +49,10 @@ class Config(BaseSettings):
     resumo_max_caracteres: int = 400_000
     # Tempo máximo de extração, conferido entre as páginas; o que já foi lido é resumido
     resumo_extracao_max_segundos: float = 30
-    # Extrações de PDF ao mesmo tempo; as demais esperam na fila
+    # Extrações de PDF ao mesmo tempo; as demais esperam na fila, por no máximo
+    # RESUMO_FILA_MAX_SEGUNDOS (depois disso, 503)
     extracao_pdf_simultaneas: int = 2
+    resumo_fila_max_segundos: float = 30
 
     # LLM (seção 9, decisão 8): Gemini 3.1 Flash-Lite; "falso" é o modelo simulado dos testes
     llm_provedor: str = "gemini"
