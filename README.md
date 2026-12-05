@@ -240,6 +240,9 @@ Todas são lidas do `.env` (ou de variáveis de ambiente).
 | `LLM_ORCAMENTO_RACIOCINIO` | `0` | Tokens de raciocínio: `0` desliga, `-1` automático |
 | `LLM_TIMEOUT_SEGUNDOS` | `90` | Tempo máximo de espera pelo modelo |
 | `PROMPT_SISTEMA` | assistente em português | Instrução de sistema enviada ao modelo |
+| `RESUMO_MAX_PAGINAS` | `300` | Páginas do PDF lidas para gerar um resumo |
+| `RESUMO_MAX_CARACTERES` | `400000` | Caracteres do texto extraído enviados ao modelo |
+| `EXTRACAO_PDF_SIMULTANEAS` | `2` | Extrações de texto de PDF ao mesmo tempo; as demais esperam |
 
 ## 7. Referência da API
 
@@ -309,7 +312,7 @@ Cada usuário tem uma cota de 500 MB em arquivos (`COTA_USUARIO_BYTES`).
 O deslocamento padrão é zero. Para a segunda página, use `deslocamento=10`. O total de arquivos
 e os bytes usados incluem todos os PDFs do usuário. O backend valida seleções múltiplas em
 uma única consulta e retorna `404` se algum PDF estiver ausente ou pertencer a outro usuário.
-Os resumos de documentos são independentes e devem ser mantidos quando o PDF for excluído.
+Os resumos de documentos são independentes e continuam disponíveis quando o PDF é excluído.
 
 Respostas de erro do envio:
 
@@ -327,6 +330,35 @@ processo morrer no meio, na próxima inicialização.
 Por que no corpo e não em multipart: com multipart (`UploadFile`), o FastAPI recebe o arquivo
 inteiro antes de conferir o login. Com o PDF no corpo, a rota confere o login primeiro e depois
 lê o envio em pedaços, gravando direto no disco e parando assim que passa de 50 MB.
+
+### Resumos (RF-004)
+
+Todas as rotas exigem login; o resumo ou o PDF de outro usuário responde `404`.
+
+| Endpoint | Descrição |
+|---|---|
+| `POST /resumos/arquivo` | `{"arquivo_id": "<id do PDF>"}`. Extrai o texto do PDF, gera o resumo com o modelo e o guarda. Responde `201` com o resumo. Pode levar alguns segundos. |
+| `GET /resumos?deslocamento=0` | Lista até 10 resumos do usuário, do mais recente ao mais antigo, com `resumos` e `total`. |
+| `GET /resumos/{id}` | Um resumo. |
+| `DELETE /resumos/{id}` | Exclui o resumo (`204`). O PDF de origem não é afetado. |
+
+Cada resumo tem `id`, `conteudo` (Markdown), `entrada_truncada`, `criado_em` e `origens`, a lista
+de PDFs de origem com `arquivo_id` e `nome`. O nome do PDF fica guardado no resumo: se o PDF for
+excluído, o resumo continua disponível, com `arquivo_id` igual a `null`.
+
+O texto é extraído das primeiras 300 páginas, até 400 mil caracteres (`RESUMO_MAX_PAGINAS` e
+`RESUMO_MAX_CARACTERES`). Se o documento passar disso, só o início é resumido e
+`entrada_truncada` vem `true`. A extração roda fora do event loop, com no máximo duas ao mesmo
+tempo. Enquanto o modelo gera o resumo, o PDF não fica travado e pode ser excluído normalmente.
+
+Respostas de erro da geração:
+
+| Código | Motivo |
+|---|---|
+| `404` | PDF inexistente ou de outro usuário. |
+| `422` | PDF sem texto extraível (por exemplo, digitalizado como imagem), corrompido ou protegido por senha. |
+| `502` | O modelo falhou ou devolveu uma resposta vazia. Nada é guardado. |
+| `504` | O modelo não respondeu em `LLM_TIMEOUT_SEGUNDOS`. Nada é guardado. |
 
 ### Usando com `curl`
 
@@ -422,6 +454,9 @@ O nginx barra abusos antes de a requisição chegar ao Python:
        default "";
    }
    limit_req_zone $limite_upload zone=upload:10m rate=10r/m;
+
+   # Até 6 gerações de resumo por minuto por IP: cada uma é uma chamada paga ao modelo
+   limit_req_zone $binary_remote_addr zone=resumo:10m rate=6r/m;
    limit_req_status 429;
    ```
 
@@ -446,6 +481,13 @@ O nginx barra abusos antes de a requisição chegar ao Python:
        proxy_request_buffering off;  # repassa o envio na hora: a aplicação confere o login
                                      # antes de o arquivo ser gravado
        proxy_http_version 1.1;       # com HTTP/1.0, o nginx ainda guardaria envios "chunked"
+       proxy_pass http://127.0.0.1:8000;
+   }
+
+   location = /resumos/arquivo {
+       limit_req zone=resumo burst=5 nodelay;
+       proxy_read_timeout 120s;      # o modelo pode levar até LLM_TIMEOUT_SEGUNDOS (90 s);
+                                     # o padrão do nginx (60 s) cortaria a resposta antes
        proxy_pass http://127.0.0.1:8000;
    }
    ```

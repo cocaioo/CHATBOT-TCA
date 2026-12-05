@@ -18,6 +18,7 @@ from .rotas import router
 from .rotas_arquivos import recuperar_exclusoes_incompletas, remover_envios_incompletos
 from .rotas_arquivos import router as router_arquivos
 from .rotas_auth import router_auth, router_usuarios
+from .rotas_resumos import router as router_resumos
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -32,6 +33,9 @@ username ou email. A sessão de login fica no cookie `sessao_usuario` (`HttpOnly
 **Arquivos:** `POST /arquivos?nome=<nome>.pdf` recebe o PDF (até 50 MB) direto no corpo da
 requisição; no Swagger, use o botão de escolher arquivo. O tipo é conferido pelo conteúdo.
 Cada usuário tem uma cota de 500 MB em arquivos.
+
+**Resumos:** `POST /resumos/arquivo` com `{"arquivo_id": "..."}` extrai o texto do PDF, gera o
+resumo com o modelo e o guarda. O resumo continua disponível mesmo depois que o PDF é excluído.
 
 **Sessão:** cada cliente tem uma única conversa, identificada por um cookie de sessão
 (`HttpOnly`, válido por 1 hora sem atividade). Pelo Swagger, o navegador guarda e envia o
@@ -83,6 +87,7 @@ async def erro_validacao(request: Request, exc: RequestValidationError):
 app.include_router(router_auth)
 app.include_router(router_usuarios)
 app.include_router(router_arquivos)
+app.include_router(router_resumos)
 app.include_router(router)
 
 

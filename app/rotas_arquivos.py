@@ -275,6 +275,18 @@ async def obter_arquivos_do_usuario(
         raise _erro_arquivo_inexistente() from None
 
 
+async def localizar_pdf(arquivo_id: uuid.UUID) -> anyio.Path:
+    """Caminho do PDF no disco, ou 404. Chame com a linha do arquivo travada para leitura,
+    para a exclusão não remover o PDF enquanto ele é lido."""
+    caminho = _caminho(arquivo_id)
+    if not await caminho.is_file():
+        # Se o registro sobreviveu ao rollback, o PDF pode ainda estar com o nome temporário.
+        caminho = caminho.with_suffix(".excluindo")
+        if not await caminho.is_file():
+            raise _erro_arquivo_inexistente()
+    return caminho
+
+
 @router.get(
     "", response_model=ListaArquivosSaida, summary="Listar os PDFs do usuário",
     responses={401: {"description": "Sem login"}},
@@ -333,12 +345,7 @@ async def baixar_arquivo(
 ):
     # A exclusão espera o FileResponse terminar de ler, com a sessão aberta até o fim da resposta.
     arquivo, = await obter_arquivos_do_usuario(db, [arquivo_id], usuario, travar_para_leitura=True)
-    caminho = _caminho(arquivo.id)
-    if not await caminho.is_file():
-        # Se o registro sobreviveu ao rollback, o PDF pode ainda estar com o nome temporário.
-        caminho = caminho.with_suffix(".excluindo")
-        if not await caminho.is_file():
-            raise _erro_arquivo_inexistente()
+    caminho = await localizar_pdf(arquivo.id)
     return FileResponse(
         str(caminho),
         media_type="application/pdf",

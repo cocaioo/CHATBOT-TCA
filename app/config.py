@@ -40,6 +40,13 @@ class Config(BaseSettings):
     mensagens_recentes: int = 10
     lote_resumo: int = 10
 
+    # Resumo de documentos (RF-004): limites da extração de texto, para proteger a memória
+    # da t3.micro e o tamanho da entrada enviada ao modelo
+    resumo_max_paginas: int = 300
+    resumo_max_caracteres: int = 400_000
+    # Extrações de PDF ao mesmo tempo; as demais esperam na fila
+    extracao_pdf_simultaneas: int = 2
+
     # LLM (seção 9, decisão 8): Gemini 3.1 Flash-Lite; "falso" é o modelo simulado dos testes
     llm_provedor: str = "gemini"
     gemini_api_key: str = ""
