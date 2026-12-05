@@ -44,6 +44,8 @@ class Config(BaseSettings):
     # da t3.micro e o tamanho da entrada enviada ao modelo
     resumo_max_paginas: int = 300
     resumo_max_caracteres: int = 400_000
+    # Tempo máximo de extração, conferido entre as páginas; o que já foi lido é resumido
+    resumo_extracao_max_segundos: float = 30
     # Extrações de PDF ao mesmo tempo; as demais esperam na fila
     extracao_pdf_simultaneas: int = 2
 

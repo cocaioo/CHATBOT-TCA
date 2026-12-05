@@ -1,17 +1,20 @@
 """Resumo de documentos (RF-004).
 
-O texto do PDF é extraído com `pypdf` numa thread, com limite de páginas e de caracteres e
-poucas extrações ao mesmo tempo, para proteger a memória da t3.micro. A chamada ao modelo
+O texto do PDF é extraído com `pypdf` numa thread, com limite de páginas, de caracteres e de
+tempo e poucas extrações ao mesmo tempo, para proteger a memória da t3.micro. O PDF é lido do
+disco com a linha travada e extraído já sem a trava: um PDF lento não segura a exclusão. A chamada ao modelo
 acontece sem transação aberta: ela pode levar até `LLM_TIMEOUT_SEGUNDOS`, e segurar uma
 conexão (e a trava do PDF) nesse tempo bloquearia exclusões e esgotaria o pool.
 
 O resumo guarda uma cópia do nome do PDF de origem e sobrevive à exclusão do PDF.
 """
 
+import io
 import logging
+import re
+import time
 import uuid
 from datetime import datetime
-from pathlib import Path
 from typing import Annotated
 
 import anyio
@@ -33,6 +36,9 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/resumos", tags=["Resumos"])
 
 RESUMOS_POR_PAGINA = 10
+SEPARADOR_PAGINAS = "\n\n"
+# Marcações que delimitam o documento no prompt; removidas do texto para ele não "fechar" o bloco
+_DELIMITADOR = re.compile(r"<\s*/?\s*documento\s*>", re.IGNORECASE)
 _limitador_extracao = anyio.CapacityLimiter(config.extracao_pdf_simultaneas)
 
 PROMPT_RESUMO = (
@@ -84,31 +90,47 @@ def _erro_resumo_inexistente() -> HTTPException:
     return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resumo não encontrado.")
 
 
-def extrair_texto(caminho: Path) -> TextoExtraido:
-    """Extrai o texto das primeiras páginas até o limite de caracteres. Síncrona: rode numa thread."""
+def extrair_texto(conteudo: bytes) -> TextoExtraido:
+    """Extrai o texto das primeiras páginas até o limite de caracteres. Síncrona: rode numa thread.
+
+    O limite de tempo é conferido entre uma página e outra: interrompe documentos com muitas
+    páginas lentas, mas não uma única página que trave o `pypdf`."""
+    prazo = time.monotonic() + config.resumo_extracao_max_segundos
+    esgotou_tempo = False
     try:
-        leitor = PdfReader(caminho)
+        leitor = PdfReader(io.BytesIO(conteudo))
         if leitor.is_encrypted and leitor.decrypt("") == PasswordType.NOT_DECRYPTED:
             raise PDFIlegivel("O PDF está protegido por senha.")
         partes: list[str] = []
         restante = config.resumo_max_caracteres
         truncado = len(leitor.pages) > config.resumo_max_paginas
         for pagina in leitor.pages[: config.resumo_max_paginas]:
+            if time.monotonic() > prazo:
+                truncado = esgotou_tempo = True
+                break
             texto = (pagina.extract_text() or "").strip()
+            if not texto:
+                continue
+            separador = len(SEPARADOR_PAGINAS) if partes else 0
+            if restante - separador <= 0:
+                truncado = True
+                break
+            restante -= separador
             if len(texto) > restante:
                 partes.append(texto[:restante])
                 truncado = True
                 break
-            if texto:
-                partes.append(texto)
-                restante -= len(texto)
-    except PDFIlegivel:
-        raise
+            partes.append(texto)
+            restante -= len(texto)
+    except (PDFIlegivel, MemoryError):
+        raise  # falta de memória é problema do servidor, não do arquivo
     except Exception as erro:  # pypdf levanta tipos variados para arquivos malformados
-        logger.info("Falha ao extrair texto de %s: %r", caminho.name, erro)
+        logger.info("Falha ao extrair texto de um PDF: %r", erro)
         raise PDFIlegivel("Não foi possível ler o PDF: o arquivo parece estar corrompido.") from None
-    texto = "\n\n".join(partes)
-    if not texto.strip():
+    texto = SEPARADOR_PAGINAS.join(partes)
+    if not texto and esgotou_tempo:
+        raise PDFIlegivel("A leitura do PDF demorou demais e nenhum texto foi extraído.")
+    if not texto:
         raise PDFIlegivel(
             "O PDF não tem texto que possa ser extraído (por exemplo, um documento digitalizado "
             "como imagem)."
@@ -121,12 +143,11 @@ def _prompt(nome: str, extraido: TextoExtraido) -> Mensagens:
         "\n\n(O documento é longo: abaixo está só o início do texto. Resuma o que foi enviado.)"
         if extraido.truncado else ""
     )
+    nome = _DELIMITADOR.sub("", nome)
+    texto = _DELIMITADOR.sub("", extraido.texto)
     return [
         {"role": "system", "content": PROMPT_RESUMO},
-        {
-            "role": "user",
-            "content": f"Documento: {nome}{aviso}\n\n<documento>\n{extraido.texto}\n</documento>",
-        },
+        {"role": "user", "content": f"Documento: {nome}{aviso}\n\n<documento>\n{texto}\n</documento>"},
     ]
 
 
@@ -183,15 +204,18 @@ async def gerar_resumo_arquivo(
     await liberar_conexao(db)
 
     async with _limitador_extracao:
-        # A trava de leitura impede que o PDF seja excluído enquanto é lido.
+        # A trava de leitura impede que o PDF seja excluído enquanto é lido do disco. A extração
+        # roda depois, já sem a trava e sem a conexão; o pypdf leria o arquivo inteiro de qualquer forma.
         await obter_arquivos_do_usuario(db, [dados.arquivo_id], usuario, travar_para_leitura=True)
         try:
-            caminho = await localizar_pdf(dados.arquivo_id)
-            extraido = await anyio.to_thread.run_sync(extrair_texto, Path(caminho))
+            pdf = await (await localizar_pdf(dados.arquivo_id)).read_bytes()
+        finally:
+            await db.commit()
+        try:
+            extraido = await anyio.to_thread.run_sync(extrair_texto, pdf)
         except PDFIlegivel as erro:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(erro)) from None
-        finally:
-            await db.commit()  # libera a trava e a conexão antes de chamar o modelo
+        del pdf  # libera a memória antes da espera pelo modelo
 
     conteudo = await _gerar_com_llm(request.app.state.llm, _prompt(nome, extraido))
 
