@@ -39,6 +39,9 @@ router = APIRouter(prefix="/resumos", tags=["Resumos"])
 
 RESUMOS_POR_PAGINA = 10
 SEPARADOR_PAGINAS = "\n\n"
+# Tempo mínimo de extração de cada PDF de uma seleção, mesmo que os anteriores tenham usado
+# todo o tempo: no pior caso, a extração passa do limite em até 2 s por PDF
+PISO_SEGUNDOS_POR_PDF = 2.0
 # Marcações que delimitam o documento no prompt; removidas do texto para ele não "fechar" o bloco
 _DELIMITADOR = re.compile(r"<\s*/?\s*documento\s*>", re.IGNORECASE)
 _limitador_extracao = anyio.CapacityLimiter(config.extracao_pdf_simultaneas)
@@ -226,6 +229,21 @@ def _do_usuario(usuario: Usuario):
     return Resumo.usuario_id == usuario.id
 
 
+def _repartir_caracteres(extraidos: list[TextoExtraido], limite: int) -> list[TextoExtraido]:
+    """Divide o limite de caracteres entre os PDFs sem depender da ordem da seleção: os textos
+    curtos entram inteiros, e o que eles não usam é dividido igualmente entre os longos."""
+    cotas = [0] * len(extraidos)
+    disponivel = limite
+    por_tamanho = sorted(range(len(extraidos)), key=lambda i: len(extraidos[i].texto))
+    for k, i in enumerate(por_tamanho):
+        cotas[i] = min(len(extraidos[i].texto), disponivel // (len(extraidos) - k))
+        disponivel -= cotas[i]
+    return [
+        TextoExtraido(texto=e.texto[:cota], truncado=e.truncado or cota < len(e.texto))
+        for e, cota in zip(extraidos, cotas)
+    ]
+
+
 async def _gerar_resumo(
     request: Request, db: AsyncSession, usuario: Usuario, arquivo_ids: list[uuid.UUID]
 ) -> Resumo:
@@ -235,33 +253,37 @@ async def _gerar_resumo(
     # Não segura uma conexão do banco enquanto espera a vez na fila de extração.
     await liberar_conexao(db)
 
-    # Os limites valem para a seleção inteira. Cada PDF recebe uma parte igual do que sobrou,
-    # e o que um PDF curto ou rápido não usa fica para os seguintes.
-    caracteres_restantes = config.resumo_max_caracteres
-    prazo = time.monotonic() + config.resumo_extracao_max_segundos
+    varios = len(arquivo_ids) > 1
     extraidos: list[TextoExtraido] = []
     async with _limitador_extracao:
+        # O tempo de extração vale para a seleção inteira e só começa a contar depois da fila.
+        # Cada PDF recebe uma parte igual do tempo que sobrou (o que um PDF rápido não usa fica
+        # para os seguintes), com um piso: um PDF lento não faz o seguinte falhar sem ser lido.
+        prazo = time.monotonic() + config.resumo_extracao_max_segundos
         for i, (arquivo_id, nome) in enumerate(zip(arquivo_ids, nomes)):
             faltam = len(arquivo_ids) - i
-            # A trava de leitura impede que o PDF seja excluído enquanto é lido do disco. A
-            # extração roda depois, sem a trava e sem a conexão; o pypdf leria o arquivo inteiro
-            # de qualquer forma.
-            await obter_arquivos_do_usuario(db, [arquivo_id], usuario, travar_para_leitura=True)
+            segundos = max((prazo - time.monotonic()) / faltam, min(PISO_SEGUNDOS_POR_PDF, config.resumo_extracao_max_segundos))
             try:
-                pdf = await (await localizar_pdf(arquivo_id)).read_bytes()
-            finally:
-                await db.commit()
-            try:
-                extraido = await anyio.to_thread.run_sync(
-                    extrair_texto, pdf, caracteres_restantes // faltam, (prazo - time.monotonic()) / faltam
-                )
+                # A trava de leitura impede que o PDF seja excluído enquanto é lido do disco. A
+                # extração roda depois, sem a trava e sem a conexão; o pypdf leria o arquivo
+                # inteiro de qualquer forma.
+                await obter_arquivos_do_usuario(db, [arquivo_id], usuario, travar_para_leitura=True)
+                try:
+                    pdf = await (await localizar_pdf(arquivo_id)).read_bytes()
+                finally:
+                    await db.commit()
+                extraido = await anyio.to_thread.run_sync(extrair_texto, pdf, config.resumo_max_caracteres, segundos)
             except PDFIlegivel as erro:
-                detalhe = str(erro) if len(arquivo_ids) == 1 else f"{nome}: {erro}"
+                detalhe = f"{nome}: {erro}" if varios else str(erro)
                 raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=detalhe) from None
+            except HTTPException as erro:
+                if varios:  # o PDF foi excluído durante a geração: diz qual
+                    erro.detail = f"{nome}: {erro.detail}"
+                raise
             del pdf  # libera a memória antes do próximo PDF e da espera pelo modelo
-            caracteres_restantes -= len(extraido.texto)
             extraidos.append(extraido)
 
+    extraidos = _repartir_caracteres(extraidos, config.resumo_max_caracteres)
     conteudo = await _gerar_com_llm(request.app.state.llm, _prompt(list(zip(nomes, extraidos))))
 
     # Um PDF pode ter sido excluído enquanto o modelo trabalhava: o resumo é guardado mesmo
@@ -314,6 +336,11 @@ async def gerar_resumo_arquivo(
 @router.post(
     "/integrado", status_code=status.HTTP_201_CREATED, response_model=ResumoSaida,
     summary="Gerar um resumo integrado de vários PDFs",
+    description=(
+        f"Gera um único resumo consolidado de 2 a {config.resumo_max_arquivos} PDFs, que indica de "
+        "qual documento vem cada informação. Os limites de texto e de tempo da extração valem para a "
+        "seleção inteira; os PDFs longos são resumidos pelo início (`entrada_truncada` = `true`)."
+    ),
     responses={
         **_ERROS_GERACAO,
         404: {"description": "Algum arquivo inexistente ou de outro usuário"},
@@ -326,9 +353,6 @@ async def gerar_resumo_integrado(
     usuario: Usuario = Depends(obter_usuario_atual),
     db: AsyncSession = Depends(obter_db),
 ):
-    """Gera um único resumo consolidado de 2 a 10 PDFs, que indica de qual documento vem cada
-    informação. Os limites de texto e de tempo da extração são divididos entre os PDFs; os
-    longos são resumidos pelo início (`entrada_truncada` = `true`)."""
     return await _gerar_resumo(request, db, usuario, dados.arquivo_ids)
 
 

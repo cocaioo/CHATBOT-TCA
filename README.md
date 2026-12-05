@@ -373,10 +373,12 @@ O texto é extraído das primeiras 300 páginas, até 400 mil caracteres e por a
 (`RESUMO_MAX_PAGINAS`, `RESUMO_MAX_CARACTERES` e `RESUMO_EXTRACAO_MAX_SEGUNDOS`). Se o documento
 passar disso, só o início é resumido e `entrada_truncada` vem `true`. No resumo integrado, os
 limites de caracteres e de tempo valem para a seleção inteira (até 10 PDFs, `RESUMO_MAX_ARQUIVOS`):
-os PDFs são lidos um de cada vez, cada um recebe uma parte igual do que sobrou, e o que um PDF
-curto não usa fica para os seguintes. Assim, o tempo de resposta e o custo da chamada ao modelo
-não crescem com o número de arquivos. A extração roda fora do
-event loop, com no máximo duas ao mesmo tempo. O PDF só fica travado enquanto é lido do disco:
+os PDFs são lidos um de cada vez, e cada um recebe uma parte igual do tempo que sobrou, com um
+piso de 2 segundos para um PDF lento não fazer o seguinte falhar. Depois da leitura, os textos
+curtos entram inteiros e o restante do limite de caracteres é dividido igualmente entre os
+longos, qualquer que seja a ordem da seleção. Assim, o tempo de resposta e o custo da chamada
+ao modelo quase não crescem com o número de arquivos. O tempo só começa a contar quando a
+requisição sai da fila de extração. A extração roda fora do event loop, com no máximo duas ao mesmo tempo. O PDF só fica travado enquanto é lido do disco:
 durante a extração e a geração, ele pode ser excluído normalmente.
 
 Respostas de erro da geração:

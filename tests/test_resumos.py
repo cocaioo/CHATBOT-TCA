@@ -1,5 +1,6 @@
 import asyncio
 import io
+import time
 import uuid
 
 import pytest
@@ -12,7 +13,7 @@ from app.config import config
 from app.db import SessionLocal
 from app.main import app
 from app.models import Resumo, ResumoArquivo
-from app.rotas_resumos import PDFIlegivel, extrair_texto
+from app.rotas_resumos import PDFIlegivel, TextoExtraido, _repartir_caracteres, extrair_texto
 
 from test_arquivos import enviar, logar
 
@@ -481,10 +482,98 @@ async def test_integrado_divide_o_limite_de_caracteres(cliente, monkeypatch):
     assert f"a.pdf\n\n{'A' * 10}\n</documento>" in mensagem and f"b.pdf\n\n{'B' * 10}\n</documento>" in mensagem
     assert "Alguns documentos são longos" in mensagem
 
-    # O que o PDF curto não usa fica para o seguinte.
-    ids = [await enviar_pdf(cliente, "abc", nome="c.pdf"), await enviar_pdf(cliente, "B" * 30, nome="d.pdf")]
-    assert (await resumir_integrado(cliente, ids)).status_code == 201
-    assert f"d.pdf\n\n{'B' * 17}\n</documento>" in llm.recebidas[-1][1]["content"]
+    # O que o PDF curto não usa fica para o longo, em qualquer ordem da seleção.
+    curto = await enviar_pdf(cliente, "abc", nome="c.pdf")
+    longo = await enviar_pdf(cliente, "B" * 30, nome="d.pdf")
+    for ordem in ([curto, longo], [longo, curto]):
+        r = await resumir_integrado(cliente, ordem)
+        assert r.status_code == 201 and r.json()["entrada_truncada"] is True
+        mensagem = llm.recebidas[-1][1]["content"]
+        assert f"d.pdf\n\n{'B' * 17}\n</documento>" in mensagem and "c.pdf\n\nabc\n</documento>" in mensagem
+
+
+def test_repartir_caracteres_nao_depende_da_ordem():
+    def textos(*tamanhos):
+        return [TextoExtraido(texto="x" * t, truncado=False) for t in tamanhos]
+
+    def repartir(*tamanhos):
+        return [(len(e.texto), e.truncado) for e in _repartir_caracteres(textos(*tamanhos), 100)]
+
+    assert repartir(300, 10) == [(90, True), (10, False)]
+    assert repartir(10, 300) == [(10, False), (90, True)]
+    assert repartir(60, 60, 5) == [(47, True), (48, True), (5, False)]
+    assert repartir(30, 40) == [(30, False), (40, False)]
+    # Truncado na extração continua truncado, mesmo cabendo no limite.
+    assert _repartir_caracteres([TextoExtraido(texto="abc", truncado=True)], 100)[0].truncado is True
+    # Com o limite mínimo (um caractere por PDF), todos recebem pelo menos um.
+    assert [len(e.texto) for e in _repartir_caracteres(textos(5, 5, 5), 3)] == [1, 1, 1]
+
+
+async def test_tempo_de_extracao_comeca_depois_da_fila(cliente, monkeypatch):
+    monkeypatch.setattr(config, "resumo_extracao_max_segundos", 5)
+    await logar(cliente)
+    recebidos = []
+    original = rotas_resumos.extrair_texto
+
+    def extrair(pdf, caracteres, segundos):
+        recebidos.append(segundos)
+        return original(pdf, caracteres, segundos)
+
+    monkeypatch.setattr(rotas_resumos, "extrair_texto", extrair)
+    arquivo_id = await enviar_pdf(cliente, "texto")
+
+    # Ocupa todas as vagas de extração por 1,5 s. Se a fila contasse, sobrariam 3,5 s.
+    limitador = rotas_resumos._limitador_extracao
+    donos = [object() for _ in range(int(limitador.total_tokens))]
+    for dono in donos:
+        await limitador.acquire_on_behalf_of(dono)
+
+    async def liberar_depois():
+        await asyncio.sleep(1.5)
+        for dono in donos:
+            limitador.release_on_behalf_of(dono)
+
+    liberacao = asyncio.create_task(liberar_depois())
+    r = await resumir(cliente, arquivo_id)
+    await liberacao
+    assert r.status_code == 201
+    assert recebidos and recebidos[0] > 4.5
+
+
+async def test_pdf_lento_nao_faz_o_seguinte_falhar(cliente, monkeypatch):
+    monkeypatch.setattr(config, "resumo_extracao_max_segundos", 1)
+    await logar(cliente)
+    recebidos = []
+    original = rotas_resumos.extrair_texto
+
+    def extrair(pdf, caracteres, segundos):
+        recebidos.append(segundos)
+        extraido = original(pdf, caracteres, segundos)
+        if len(recebidos) == 1:
+            time.sleep(1.2)  # o primeiro PDF passa do tempo da seleção inteira
+        return extraido
+
+    monkeypatch.setattr(rotas_resumos, "extrair_texto", extrair)
+    ids = [await enviar_pdf(cliente, "lento", nome="lento.pdf"), await enviar_pdf(cliente, "ok", nome="ok.pdf")]
+
+    r = await resumir_integrado(cliente, ids)
+    assert r.status_code == 201
+    assert recebidos[1] == pytest.approx(1)  # piso: min(2 s, limite configurado)
+
+
+async def test_pdf_excluido_no_meio_da_selecao_indica_qual(cliente, monkeypatch):
+    await logar(cliente)
+    ids = [await enviar_pdf(cliente, "um", nome="um.pdf"), await enviar_pdf(cliente, "dois", nome="dois.pdf")]
+    original = rotas_resumos.extrair_texto
+
+    def extrair_e_apagar_o_segundo(pdf, caracteres, segundos):
+        (config.diretorio_dados / "pdfs" / f"{ids[1]}.pdf").unlink(missing_ok=True)
+        return original(pdf, caracteres, segundos)
+
+    monkeypatch.setattr(rotas_resumos, "extrair_texto", extrair_e_apagar_o_segundo)
+    r = await resumir_integrado(cliente, ids)
+    assert r.status_code == 404 and r.json()["detail"] == "dois.pdf: Arquivo não encontrado."
+    assert await contar_resumos() == 0
 
 
 async def test_integrado_permanece_apos_excluir_um_pdf(cliente):
