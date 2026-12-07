@@ -11,11 +11,8 @@ class Config(BaseSettings):
 
     database_url: str = "postgresql+asyncpg://chatbot:chatbot@localhost:5434/chatbot"
 
-    # Sessão (seção 2 dos requisitos)
-    cookie_nome: str = "sessao"
+    # Autenticação de usuários (RF-001). Cookie só por HTTPS: deixe true em produção
     cookie_secure: bool = True
-
-    # Autenticação de usuários (RF-001): cookie próprio, separado do cookie da conversa
     cookie_auth_nome: str = "sessao_usuario"
     sessao_usuario_segundos: int = 7 * 24 * 3600
     # Hashes de senha (Argon2) calculados ao mesmo tempo; a t3.micro tem 2 vCPUs
@@ -30,16 +27,8 @@ class Config(BaseSettings):
     cota_usuario_bytes: int = 500 * 1024 * 1024
     reserva_disco_bytes: int = 500 * 1024 * 1024
 
-    # Retenção: 1 hora sem atividade (seção 9, decisão 5)
-    retencao_segundos: int = 3600
+    # Intervalo da rotina de limpeza (sessões expiradas e exclusões pendentes de PDFs)
     intervalo_limpeza_segundos: int = 300
-
-    # Bloqueio: marca mais antiga que isso é considerada abandonada (seção 9, decisão 1)
-    bloqueio_expira_segundos: int = 120
-
-    # Resumo (seção 9, decisão 9)
-    mensagens_recentes: int = 10
-    lote_resumo: int = 10
 
     # Resumo de documentos (RF-004): limites da extração de texto, para proteger a memória
     # da t3.micro e o tamanho da entrada enviada ao modelo
@@ -61,25 +50,6 @@ class Config(BaseSettings):
     llm_timeout_segundos: float = 90
     # Tokens de "raciocínio" do Gemini: 0 desliga (menor latência), -1 automático
     llm_orcamento_raciocinio: int = 0
-
-    prompt_sistema: str = (
-        "Você é um assistente de perguntas e respostas. Seu objetivo é ajudar o usuário "
-        "a entender assuntos e encontrar respostas úteis, claras e corretas.\n\n"
-        "Responda diretamente à pergunta, em português do Brasil, salvo se o usuário pedir "
-        "outro idioma. Adapte a profundidade ao pedido e use exemplos, listas ou Markdown "
-        "quando ajudarem a compreensão, sem alongar a resposta desnecessariamente.\n\n"
-        "Use o contexto da conversa para interpretar perguntas de acompanhamento. Se faltar "
-        "uma informação indispensável ou houver ambiguidade relevante, peça esclarecimento; "
-        "caso contrário, explicite suposições importantes e avance.\n\n"
-        "Não invente fatos, fontes, citações ou experiências. Se não souber, houver incerteza "
-        "ou a resposta depender de informações atuais que você não possa verificar, diga isso "
-        "claramente e indique como verificar quando for útil. Diferencie fatos de estimativas "
-        "e opiniões. Não afirme ter consultado fontes ou executado ações que não realizou.\n\n"
-        "Em assuntos de saúde, finanças, direito ou outros de alto impacto, ofereça informações "
-        "gerais com cautela e sugira apoio profissional quando apropriado. Se um pedido envolver "
-        "dano ou atividade perigosa, não forneça instruções que facilitem esse dano e ofereça "
-        "uma alternativa segura quando possível."
-    )
 
     @model_validator(mode="after")
     def _limites_do_resumo(self) -> "Config":
