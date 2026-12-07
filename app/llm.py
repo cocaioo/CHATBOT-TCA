@@ -63,15 +63,21 @@ class LLMGemini:
                 "coloque-a no arquivo .env (veja o README)."
             )
         from google import genai
+        from google.genai import types
 
         self.cliente = genai.Client(
             api_key=config.gemini_api_key,
-            http_options={
+            http_options=types.HttpOptions(
                 # A instrução de sistema (system_instruction) só é aceita na versão v1beta da
                 # API; na v1, padrão desta versão do SDK, a chamada é recusada com erro 400.
-                "api_version": "v1beta",
-                "timeout": int(config.llm_timeout_segundos * 1000),
-            },
+                api_version="v1beta",
+                timeout=int(config.llm_timeout_segundos * 1000),
+                # Falhas temporárias (como 503 "alta demanda", comum no Gemini) são repetidas
+                # após 1 a 2 s e depois 2 a 3 s. A rota limita o tempo total (LLM_TIMEOUT_SEGUNDOS).
+                retry_options=types.HttpRetryOptions(
+                    attempts=config.llm_tentativas, initial_delay=1.0, max_delay=4.0
+                ),
+            ),
         )
 
     def _configuracao(self, sistema: str | None):

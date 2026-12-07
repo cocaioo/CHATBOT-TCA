@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Annotated
 
 import anyio
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import AfterValidator, BaseModel, EmailStr, StringConstraints, model_validator
 from sqlalchemy import select
@@ -34,14 +34,6 @@ Username = Annotated[
 Email = Annotated[EmailStr, AfterValidator(str.lower)]
 Senha = Annotated[str, StringConstraints(min_length=8, max_length=128)]
 Descricao = Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)]
-
-
-class RegistroEntrada(BaseModel):
-    nome_completo: NomeCompleto
-    username: Username
-    email: Email
-    senha: Senha
-    descricao: Descricao | None = None
 
 
 class LoginEntrada(BaseModel):
@@ -127,23 +119,47 @@ async def _salvar(db: AsyncSession) -> None:
 @router_auth.post(
     "/registro", status_code=status.HTTP_201_CREATED, response_model=UsuarioSaida,
     summary="Cadastrar um usuário (já entra logado)",
-    responses={409: {"description": "Username ou email já cadastrado"}},
+    responses={
+        409: {"description": "Username ou email já cadastrado"},
+        413: {"description": "Imagem maior que o limite"},
+        415: {"description": "Formato de imagem não suportado (use PNG, JPEG ou WebP)"},
+    },
 )
 async def registrar(
-    entrada: RegistroEntrada, request: Request, response: Response,
+    request: Request,
+    response: Response,
+    nome_completo: Annotated[NomeCompleto, Form()],
+    username: Annotated[Username, Form()],
+    email: Annotated[Email, Form()],
+    senha: Annotated[Senha, Form()],
+    descricao: Annotated[Descricao | None, Form()] = None,
+    imagem: Annotated[
+        UploadFile | None, File(description="Imagem de perfil opcional: PNG, JPEG ou WebP, até 2 MB")
+    ] = None,
     db: AsyncSession = Depends(obter_db),
 ):
-    await _conferir_disponibilidade(db, entrada.username, entrada.email)
+    """Formulário (`multipart/form-data`). Com imagem inválida, a conta não é criada."""
+    imagem_lida = await _ler_imagem(imagem) if imagem is not None else None
+    await _conferir_disponibilidade(db, username, email)
     await liberar_conexao(db)
     usuario = Usuario(
-        nome_completo=entrada.nome_completo,
-        username=entrada.username,
-        email=entrada.email,
-        senha_hash=await gerar_hash_senha(entrada.senha),
-        descricao=entrada.descricao or None,
+        id=uuid.uuid4(),  # gerado aqui para dar nome à imagem antes de gravar a conta
+        nome_completo=nome_completo,
+        username=username,
+        email=email,
+        senha_hash=await gerar_hash_senha(senha),
+        descricao=descricao or None,
     )
+    if imagem_lida is not None:
+        usuario.imagem_perfil = await _gravar_imagem(usuario.id, *imagem_lida)
     db.add(usuario)
-    await _salvar(db)
+    try:
+        await _salvar(db)
+    except BaseException:
+        if usuario.imagem_perfil:  # a conta não foi criada: a imagem não pode ficar no disco
+            with anyio.CancelScope(shield=True):
+                await (_diretorio_imagens() / usuario.imagem_perfil).unlink(missing_ok=True)
+        raise
     await db.refresh(usuario)  # carrega criado_em, gerado pelo banco
     await iniciar_sessao(db, request, response, usuario.id)
     return _saida(usuario)
@@ -238,18 +254,8 @@ def _diretorio_imagens() -> anyio.Path:
     return anyio.Path(config.diretorio_dados) / "imagens_perfil"
 
 
-@router_usuarios.put(
-    "/eu/imagem", response_model=UsuarioSaida, summary="Enviar a imagem de perfil",
-    responses={
-        413: {"description": "Imagem maior que o limite"},
-        415: {"description": "Formato não suportado (use PNG, JPEG ou WebP)"},
-    },
-)
-async def enviar_imagem(
-    arquivo: UploadFile,
-    usuario: Usuario = Depends(obter_usuario_atual),
-    db: AsyncSession = Depends(obter_db),
-):
+async def _ler_imagem(arquivo: UploadFile) -> tuple[bytes, str]:
+    """Devolve o conteúdo e o formato da imagem, ou responde 413 (grande demais) ou 415."""
     limite = config.imagem_perfil_max_bytes
     dados = await arquivo.read(limite + 1)
     if len(dados) > limite:
@@ -263,17 +269,35 @@ async def enviar_imagem(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
             detail="Formato não suportado. Envie uma imagem PNG, JPEG ou WebP.",
         )
+    return dados, formato
 
+
+async def _gravar_imagem(usuario_id: uuid.UUID, dados: bytes, formato: str) -> str:
     diretorio = _diretorio_imagens()
     await diretorio.mkdir(parents=True, exist_ok=True)
     # Nome gerado pelo servidor: o nome enviado pelo cliente nunca vira caminho no disco.
-    nome = f"{usuario.id}.{formato}"
+    nome = f"{usuario_id}.{formato}"
     await (diretorio / nome).write_bytes(dados)
+    return nome
 
+
+@router_usuarios.put(
+    "/eu/imagem", response_model=UsuarioSaida, summary="Enviar a imagem de perfil",
+    responses={
+        413: {"description": "Imagem maior que o limite"},
+        415: {"description": "Formato não suportado (use PNG, JPEG ou WebP)"},
+    },
+)
+async def enviar_imagem(
+    arquivo: UploadFile,
+    usuario: Usuario = Depends(obter_usuario_atual),
+    db: AsyncSession = Depends(obter_db),
+):
+    nome = await _gravar_imagem(usuario.id, *await _ler_imagem(arquivo))
     anterior, usuario.imagem_perfil = usuario.imagem_perfil, nome
     await db.commit()
     if anterior and anterior != nome:
-        await (diretorio / anterior).unlink(missing_ok=True)
+        await (_diretorio_imagens() / anterior).unlink(missing_ok=True)
     return _saida(usuario)
 
 

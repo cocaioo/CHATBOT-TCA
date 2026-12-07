@@ -33,7 +33,7 @@ def arquivos_no_disco() -> list[str]:
 
 
 async def logar(cliente, username="ana"):
-    r = await cliente.post("/auth/registro", json={
+    r = await cliente.post("/auth/registro", data={
         "nome_completo": "Usuária Teste", "username": username,
         "email": f"{username}@exemplo.com", "senha": "senha-forte-123",
     })

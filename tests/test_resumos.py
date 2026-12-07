@@ -677,3 +677,40 @@ async def test_isolamento_do_resumo_integrado(novo_cliente):
 async def test_integrado_exige_login(cliente):
     r = await cliente.post("/resumos/integrado", json={"arquivo_ids": [str(uuid.uuid4()), str(uuid.uuid4())]})
     assert r.status_code == 401
+
+
+# --- Filtro por PDF ---
+
+
+async def test_lista_so_os_resumos_de_um_pdf(cliente):
+    await logar(cliente)
+    um = await enviar_pdf(cliente, "um", nome="um.pdf")
+    dois = await enviar_pdf(cliente, "dois", nome="dois.pdf")
+    tres = await enviar_pdf(cliente, "tres", nome="tres.pdf")
+    so_um = (await resumir(cliente, um)).json()["id"]
+    integrado = (await resumir_integrado(cliente, [um, dois])).json()["id"]
+    so_dois = (await resumir(cliente, dois)).json()["id"]
+
+    def ids(resposta):
+        return [resumo["id"] for resumo in resposta.json()["resumos"]]
+
+    r = await cliente.get("/resumos", params={"arquivo_id": um})
+    assert r.status_code == 200 and ids(r) == [integrado, so_um] and r.json()["total"] == 2
+    r = await cliente.get("/resumos", params={"arquivo_id": dois})
+    assert ids(r) == [so_dois, integrado] and r.json()["total"] == 2
+    assert (await cliente.get("/resumos", params={"arquivo_id": tres})).json() == {"resumos": [], "total": 0}
+    assert (await cliente.get("/resumos")).json()["total"] == 3
+
+
+async def test_filtro_por_pdf_de_outro_usuario_ou_inexistente_responde_404(novo_cliente):
+    ana = await logar(novo_cliente(), "ana")
+    beto = await logar(novo_cliente(), "beto")
+    arquivo_id = await enviar_pdf(ana, "dados da ana")
+    await resumir(ana, arquivo_id)
+
+    assert (await beto.get("/resumos", params={"arquivo_id": arquivo_id})).status_code == 404
+    assert (await ana.get("/resumos", params={"arquivo_id": str(uuid.uuid4())})).status_code == 404
+    # Depois de excluído, o PDF não existe mais: o resumo continua na listagem geral.
+    assert (await ana.delete(f"/arquivos/{arquivo_id}")).status_code == 204
+    assert (await ana.get("/resumos", params={"arquivo_id": arquivo_id})).status_code == 404
+    assert (await ana.get("/resumos")).json()["total"] == 1

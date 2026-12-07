@@ -41,6 +41,12 @@ def test_configuracao_desliga_raciocinio(monkeypatch):
     assert cfg.thinking_config.thinking_budget == 0
 
 
+def test_repete_falhas_temporarias_do_gemini(monkeypatch):
+    monkeypatch.setattr(config, "gemini_api_key", "chave-de-teste")
+    opcoes = LLMGemini().cliente._api_client._http_options.retry_options
+    assert opcoes.attempts == config.llm_tentativas == 3
+
+
 def test_criar_llm(monkeypatch):
     monkeypatch.setattr(config, "llm_provedor", "falso")
     assert isinstance(criar_llm(), LLMFalso)

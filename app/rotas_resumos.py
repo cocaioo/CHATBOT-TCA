@@ -393,16 +393,26 @@ async def gerar_resumo_integrado(
 
 @router.get(
     "", response_model=ListaResumosSaida, summary="Listar os resumos do usuário",
-    responses={401: {"description": "Sem login"}},
+    responses={
+        401: {"description": "Sem login"},
+        404: {"description": "Filtro por um PDF inexistente ou de outro usuário"},
+    },
 )
 async def listar_resumos(
     deslocamento: Annotated[int, Query(ge=0, le=2**63 - 1, description="Quantidade de resumos a pular")] = 0,
+    arquivo_id: Annotated[
+        uuid.UUID | None, Query(description="Só os resumos (simples ou integrados) que usaram este PDF")
+    ] = None,
     usuario: Usuario = Depends(obter_usuario_atual),
     db: AsyncSession = Depends(obter_db),
 ):
-    total = await db.scalar(select(func.count()).select_from(Resumo).where(_do_usuario(usuario)))
+    filtro = _do_usuario(usuario)
+    if arquivo_id is not None:
+        await obter_arquivos_do_usuario(db, [arquivo_id], usuario)  # 404 se o PDF não for do usuário
+        filtro = filtro & Resumo.origens.any(ResumoArquivo.arquivo_id == arquivo_id)
+    total = await db.scalar(select(func.count()).select_from(Resumo).where(filtro))
     resumos = await db.scalars(
-        select(Resumo).where(_do_usuario(usuario))
+        select(Resumo).where(filtro)
         .order_by(Resumo.criado_em.desc(), Resumo.id.desc())
         .limit(RESUMOS_POR_PAGINA).offset(deslocamento)
     )

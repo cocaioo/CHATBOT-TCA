@@ -136,13 +136,13 @@ IMDS estiver habilitado. Habilitar essa opção permite que processos locais lei
 ## 3. Usando a API pelo Swagger
 
 1. Abra http://localhost:8001/docs.
-2. Em **`POST /auth/registro`**, clique em *Try it out*, preencha os dados e clique em *Execute*.
-   O cadastro já deixa você logado: o navegador guarda o cookie de login e o envia sozinho nas
-   próximas chamadas.
+2. Em **`POST /auth/registro`**, clique em *Try it out*, preencha o formulário (a imagem de
+   perfil é opcional) e clique em *Execute*. O cadastro já deixa você logado: o navegador guarda
+   o cookie de login e o envia sozinho nas próximas chamadas.
 3. Em **`POST /arquivos`**, escolha um PDF e informe o `nome`. Copie o `id` da resposta.
 4. Em **`POST /resumos/arquivo`**, envie `{"arquivo_id": "<id copiado>"}` para gerar o resumo.
    Com dois ou mais PDFs, use **`POST /resumos/integrado`** com `{"arquivo_ids": [...]}`.
-5. Em **`GET /resumos`**, veja os resumos guardados.
+5. Em **`GET /resumos`**, veja os resumos guardados. Com `arquivo_id`, só os de um PDF.
 
 Para simular outro usuário, use outro navegador ou uma janela anônima.
 
@@ -172,8 +172,13 @@ por mensagens.
 O plano gratuito da API do Gemini tem limites de requisições por minuto e por dia. Em 14/11/2026,
 o limite verificado para o `gemini-2.5-flash` foi de **5 requisições por minuto**. Cada resumo
 (de um PDF ou integrado) usa uma requisição. Ao ultrapassar o limite, a API recusa novas chamadas
-por alguns segundos (erro 429), e a aplicação responde `502`. Consulte os limites atuais da sua
-conta no Google AI Studio, principalmente antes de demonstrações ou testes com vários usuários.
+por alguns segundos (erro 429). Consulte os limites atuais da sua conta no Google AI Studio,
+principalmente antes de demonstrações ou testes com vários usuários.
+
+Falhas temporárias do Gemini (429, 500, 503 e parecidas) são repetidas automaticamente: até 3
+tentativas por resumo (`LLM_TENTATIVAS`), com espera de 1 a 3 segundos entre elas. Isso é comum
+no 503 "This model is currently experiencing high demand": na medição de 07/12/2026, ele apareceu
+em 3 de 8 chamadas. Se todas as tentativas falharem, a aplicação responde `502`.
 
 No projeto da equipe, o faturamento **pré-pago** está ativado (créditos de R$ 30, sem recarga
 automática), o que remove o limite de 5 por minuto. Os créditos são usados só na geração de
@@ -218,10 +223,11 @@ Todas são lidas do `.env` (ou de variáveis de ambiente).
 | `GEMINI_API_KEY` | vazio | Chave da API do Gemini (obrigatória com `gemini`) |
 | `LLM_MODELO` | `gemini-3.1-flash-lite` | Nome do modelo |
 | `LLM_ORCAMENTO_RACIOCINIO` | `0` | Tokens de raciocínio: `0` desliga, `-1` automático |
-| `LLM_TIMEOUT_SEGUNDOS` | `90` | Tempo máximo de espera pelo modelo |
+| `LLM_TIMEOUT_SEGUNDOS` | `90` | Tempo máximo de espera pelo modelo, somando as tentativas |
+| `LLM_TENTATIVAS` | `3` | Tentativas por resumo quando o modelo falha temporariamente (`1` desliga a repetição) |
 | `RESUMO_MAX_PAGINAS` | `300` | Páginas do PDF lidas para gerar um resumo |
 | `RESUMO_MAX_ARQUIVOS` | `10` | PDFs por resumo integrado |
-| `RESUMO_MAX_CARACTERES` | `400000` | Caracteres do texto extraído enviados ao modelo (por resumo, somando todos os PDFs) |
+| `RESUMO_MAX_CARACTERES` | `200000` | Caracteres do texto extraído enviados ao modelo (por resumo, somando todos os PDFs) |
 | `RESUMO_EXTRACAO_MAX_SEGUNDOS` | `30` | Tempo máximo de extração do texto, por resumo; o que já foi lido é resumido |
 | `EXTRACAO_PDF_SIMULTANEAS` | `2` | Extrações de texto de PDF ao mesmo tempo; as demais esperam na fila |
 | `RESUMO_FILA_MAX_SEGUNDOS` | `30` | Espera máxima na fila de extração; depois disso, `503` |
@@ -246,7 +252,7 @@ login respondem `401`.
 
 | Endpoint | Descrição |
 |---|---|
-| `POST /auth/registro` | Cadastra e já entra logado. Obrigatórios: `nome_completo`, `username`, `email`, `senha` (mín. 8). Opcional: `descricao`. `409` se username ou email já existir. |
+| `POST /auth/registro` | Cadastra e já entra logado. Recebe um formulário (`multipart/form-data`). Obrigatórios: `nome_completo`, `username`, `email`, `senha` (mín. 8). Opcionais: `descricao` e `imagem` (PNG, JPEG ou WebP, até 2 MB). `409` se username ou email já existir; `413` ou `415` se a imagem for grande demais ou de outro formato, e nesse caso a conta não é criada. |
 | `POST /auth/login` | `{"login": "<username ou email>", "senha": "..."}`. `401` com mensagem única para usuário inexistente ou senha errada. |
 | `POST /auth/logout` | Encerra a sessão no servidor e apaga o cookie. |
 | `GET /auth/eu` | Dados do usuário logado (nunca inclui a senha). |
@@ -302,7 +308,7 @@ Todas as rotas exigem login; o resumo ou o PDF de outro usuário responde `404`.
 |---|---|
 | `POST /resumos/arquivo` | `{"arquivo_id": "<id do PDF>"}`. Extrai o texto do PDF, gera o resumo com o modelo e o guarda. Responde `201` com o resumo. Pode levar alguns segundos. |
 | `POST /resumos/integrado` | `{"arquivo_ids": ["<id 1>", "<id 2>", ...]}`, de 2 a 10 PDFs sem repetição. Gera um único resumo consolidado, que indica de qual documento vem cada informação e aponta concordâncias e diferenças entre eles. Responde `201` com o resumo. |
-| `GET /resumos?deslocamento=0` | Lista até 10 resumos do usuário, do mais recente ao mais antigo, com `resumos` e `total`. |
+| `GET /resumos?deslocamento=0` | Lista até 10 resumos do usuário, do mais recente ao mais antigo, com `resumos` e `total`. Com `arquivo_id=<id do PDF>`, lista só os resumos (simples ou integrados) que usaram aquele PDF; `404` se o PDF for de outro usuário, não existir ou já tiver sido excluído. |
 | `GET /resumos/{id}` | Um resumo. |
 | `DELETE /resumos/{id}` | Exclui o resumo (`204`). O PDF de origem não é afetado. |
 
@@ -330,7 +336,7 @@ curl -b cookies.txt -X POST https://13.58.162.232/resumos/integrado   -H "Conten
 }
 ```
 
-O texto é extraído das primeiras 300 páginas, até 400 mil caracteres e por até 30 segundos
+O texto é extraído das primeiras 300 páginas, até 200 mil caracteres e por até 30 segundos
 (`RESUMO_MAX_PAGINAS`, `RESUMO_MAX_CARACTERES` e `RESUMO_EXTRACAO_MAX_SEGUNDOS`). Se o documento
 passar disso, só o início é resumido e `entrada_truncada` vem `true`. No resumo integrado, os
 limites de caracteres e de tempo valem para a seleção inteira (até 10 PDFs, `RESUMO_MAX_ARQUIVOS`):
@@ -341,6 +347,25 @@ os longos, com o aviso de corte só no bloco do documento cortado. O resultado n
 ordem da seleção, que só define a numeração ("Documento 1", "Documento 2"...) usada pelo modelo
 para citar a origem de cada informação, mesmo quando dois PDFs têm o mesmo nome. Assim, o tempo
 de resposta e o custo da chamada ao modelo quase não crescem com o número de arquivos.
+
+#### Tempo de resposta (seção 7 do enunciado: menos de 30 segundos)
+
+Medido em 07/12/2026, com o Gemini 3.1 Flash-Lite de verdade e a aplicação rodando localmente
+(no EC2, a extração do texto deve ser mais lenta: ela levou menos de 1 s nesta máquina). Os PDFs
+são relatórios de texto gerados para o teste.
+
+| Cenário | Tempo |
+|---|---|
+| 1 PDF de 5 páginas (14 mil caracteres) | 5,8 a 6,2 s |
+| 1 PDF de 40 páginas (108 mil caracteres) | 5,9 s |
+| 1 PDF de 300 páginas (cortado em 200 mil caracteres) | 6,6 a 15,7 s |
+| Integrado de 3 PDFs (cerca de 124 mil caracteres) | 6,5 s |
+| Integrado de 10 PDFs de 20 páginas (cortado em 200 mil caracteres) | 8,4 a 8,9 s |
+
+O limite de caracteres era de 400 mil e caiu para 200 mil por causa dessa medição: com 400 mil, o
+modelo levou de 24 a 47 s, acima da meta. Até 200 mil, levou de 5 a 12 s na maioria das vezes,
+com casos isolados de 15,7 e 19,5 s. O tempo do Gemini varia bastante com a demanda do serviço no
+momento.
 
 A extração roda fora do event loop, com no máximo duas ao mesmo tempo
 (`EXTRACAO_PDF_SIMULTANEAS`). As demais esperam na fila por até 30 segundos
@@ -354,7 +379,7 @@ Respostas de erro da geração:
 |---|---|
 | `404` | PDF inexistente ou de outro usuário (no integrado, basta um da lista). |
 | `422` | PDF sem texto extraível (por exemplo, digitalizado como imagem), corrompido ou protegido por senha; no integrado, a mensagem começa com o nome do PDF. Também para seleção inválida no integrado: vazia, com um só PDF, com mais de 10 ou com repetidos. |
-| `502` | O modelo falhou ou devolveu uma resposta vazia. Nada é guardado. |
+| `502` | O modelo falhou (depois das tentativas, para falhas temporárias) ou devolveu uma resposta vazia. Nada é guardado. |
 | `503` | A fila de extração ficou cheia por mais de `RESUMO_FILA_MAX_SEGUNDOS`. Nada é guardado; tente de novo. |
 | `504` | O modelo não respondeu em `LLM_TIMEOUT_SEGUNDOS`. Nada é guardado. |
 
@@ -363,6 +388,9 @@ Respostas de erro da geração:
 O `curl` precisa guardar o cookie entre as chamadas:
 
 ```bash
+curl -c cookies.txt https://13.58.162.232/auth/registro -F nome_completo="Ana Souza" \
+  -F username=ana -F email=ana@exemplo.com -F senha="<senha>" -F imagem=@foto.png
+
 curl -c cookies.txt -X POST https://13.58.162.232/auth/login \
   -H "Content-Type: application/json" -d '{"login": "<username>", "senha": "<senha>"}'
 
@@ -469,7 +497,13 @@ O nginx barra abusos antes de a requisição chegar ao Python:
        proxy_pass http://127.0.0.1:8000;
    }
 
-   location ~ ^/(auth/login|auth/registro|usuarios/eu/senha)$ {
+   location = /auth/registro {
+       client_max_body_size 3m;      # imagem de perfil opcional de até 2 MB + folga
+       limit_req zone=login burst=10 nodelay;
+       proxy_pass http://127.0.0.1:8000;
+   }
+
+   location ~ ^/(auth/login|usuarios/eu/senha)$ {
        limit_req zone=login burst=10 nodelay;
        proxy_pass http://127.0.0.1:8000;
    }
