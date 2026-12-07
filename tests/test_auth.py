@@ -1,8 +1,12 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
+import pytest
 from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import rotas_arquivos, rotas_auth
 from app.auth import remover_sessoes_expiradas
 from app.config import config
 from app.db import SessionLocal
@@ -23,8 +27,14 @@ def dados(**extra):
     }
 
 
-async def registrar(cliente, **extra):
-    return await cliente.post("/auth/registro", json=dados(**extra))
+async def registrar(cliente, imagem=None, **extra):
+    arquivos = {"imagem": imagem} if imagem is not None else None
+    return await cliente.post("/auth/registro", data=dados(**extra), files=arquivos)
+
+
+def imagens_no_disco() -> list[str]:
+    pasta = config.diretorio_dados / "imagens_perfil"
+    return sorted(p.name for p in pasta.iterdir()) if pasta.exists() else []
 
 
 async def contar_sessoes() -> int:
@@ -94,7 +104,7 @@ async def test_registro_valida_campos(cliente):
     for obrigatorio in ("nome_completo", "username", "email", "senha"):
         corpo = dados()
         del corpo[obrigatorio]
-        assert (await cliente.post("/auth/registro", json=corpo)).status_code == 422, obrigatorio
+        assert (await cliente.post("/auth/registro", data=corpo)).status_code == 422, obrigatorio
     assert await contar_sessoes() == 0
 
 
@@ -122,8 +132,8 @@ async def test_login_invalido_nao_revela_o_motivo(novo_cliente):
 
 async def test_erro_de_validacao_nao_devolve_a_senha(cliente):
     curta = await registrar(cliente, senha="curta12")
-    sem_email = await cliente.post("/auth/registro", json={**dados(senha="segredo-123456"), "email": None})
-    faltando = await cliente.post("/auth/registro", json={"username": "ana", "senha": "segredo-123456"})
+    sem_email = await cliente.post("/auth/registro", data={**dados(senha="segredo-123456"), "email": None})
+    faltando = await cliente.post("/auth/registro", data={"username": "ana", "senha": "segredo-123456"})
     login = await cliente.post("/auth/login", json={"login": "", "senha": "segredo-123456"})
     for r in (curta, sem_email, faltando, login):
         assert r.status_code == 422
@@ -269,14 +279,45 @@ async def test_enviar_baixar_e_remover_imagem(cliente):
     await cliente.put("/usuarios/eu/imagem", files={"arquivo": ("foto.jpg", JPEG, "image/jpeg")})
     baixada = await cliente.get("/usuarios/eu/imagem")
     assert baixada.content == JPEG and baixada.headers["content-type"] == "image/jpeg"
-    pasta = config.diretorio_dados / "imagens_perfil"
     usuario_id = (await cliente.get("/auth/eu")).json()["id"]
-    assert not (pasta / f"{usuario_id}.png").exists()
+    [imagem] = imagens_no_disco()
+    assert imagem.startswith(usuario_id) and imagem.endswith(".jpg")
 
     assert (await cliente.delete("/usuarios/eu/imagem")).status_code == 204
     assert (await cliente.get("/auth/eu")).json()["imagem_perfil_url"] is None
     assert (await cliente.get("/usuarios/eu/imagem")).status_code == 404
-    assert not (pasta / f"{usuario_id}.jpg").exists()
+    assert imagens_no_disco() == []
+
+
+async def test_troca_de_imagem_que_falha_no_banco_mantem_a_anterior(cliente, monkeypatch):
+    await registrar(cliente, imagem=("foto.png", PNG, "image/png"))
+    antes = imagens_no_disco()
+    commit_original = AsyncSession.commit
+
+    async def commit_que_falha(self):
+        if any(isinstance(objeto, Usuario) for objeto in self.dirty):
+            raise RuntimeError("banco fora do ar")
+        return await commit_original(self)
+
+    monkeypatch.setattr(AsyncSession, "commit", commit_que_falha)
+    with pytest.raises(RuntimeError):
+        await cliente.put("/usuarios/eu/imagem", files={"arquivo": ("foto.png", PNG + b"nova", "image/png")})
+    with pytest.raises(RuntimeError):
+        await cliente.delete("/usuarios/eu/imagem")
+    monkeypatch.undo()
+    # A imagem nova foi apagada e a anterior continua no disco, sem ter sido sobrescrita.
+    assert imagens_no_disco() == antes
+    assert (await cliente.get("/usuarios/eu/imagem")).content == PNG
+
+
+async def test_trocas_simultaneas_de_imagem_nao_deixam_arquivos_esquecidos(cliente):
+    await registrar(cliente, imagem=("foto.png", PNG, "image/png"))
+    respostas = await asyncio.gather(*(
+        cliente.put("/usuarios/eu/imagem", files={"arquivo": ("foto.png", PNG + bytes([i]), "image/png")})
+        for i in range(4)
+    ))
+    assert [r.status_code for r in respostas] == [200] * 4
+    assert len(imagens_no_disco()) == 1
 
 
 async def test_imagem_invalida_ou_grande_demais_e_recusada(cliente):
@@ -286,6 +327,80 @@ async def test_imagem_invalida_ou_grande_demais_e_recusada(cliente):
     grande = PNG + b"\x00" * config.imagem_perfil_max_bytes
     assert (await cliente.put("/usuarios/eu/imagem", files={"arquivo": ("foto.png", grande, "image/png")})).status_code == 413
     assert (await cliente.get("/auth/eu")).json()["imagem_perfil_url"] is None
+
+
+async def test_registro_com_imagem_de_perfil(cliente):
+    r = await registrar(cliente, imagem=("../../foto.png", PNG, "image/png"))
+    assert r.status_code == 201 and r.json()["imagem_perfil_url"] == "/usuarios/eu/imagem"
+    baixada = await cliente.get("/usuarios/eu/imagem")
+    assert baixada.status_code == 200 and baixada.content == PNG
+    [imagem] = imagens_no_disco()
+    assert imagem.startswith(r.json()["id"]) and imagem.endswith(".png")
+
+
+async def test_registro_sem_imagem_escolhida(cliente):
+    # Formulário do navegador sem arquivo escolhido: o campo chega vazio e sem nome.
+    r = await registrar(cliente, imagem=("", b"", "application/octet-stream"))
+    assert r.status_code == 201 and r.json()["imagem_perfil_url"] is None
+    assert imagens_no_disco() == []
+
+
+async def test_registro_com_imagem_invalida_nao_cria_a_conta(cliente):
+    falsa = await registrar(cliente, imagem=("foto.png", b"<script>", "image/png"))
+    grande = PNG + b"\x00" * config.imagem_perfil_max_bytes
+    grande_demais = await registrar(cliente, imagem=("foto.png", grande, "image/png"))
+    assert falsa.status_code == 415 and grande_demais.status_code == 413
+    async with SessionLocal() as db:
+        assert await db.scalar(select(func.count()).select_from(Usuario)) == 0
+    assert COOKIE not in cliente.cookies and imagens_no_disco() == []
+
+
+async def test_imagem_sem_espaco_em_disco_e_recusada(novo_cliente, monkeypatch):
+    ana = novo_cliente()
+    await registrar(ana)
+    disco_na_reserva = SimpleNamespace(free=config.reserva_disco_bytes)
+    monkeypatch.setattr(rotas_arquivos.shutil, "disk_usage", lambda _: disco_na_reserva)
+
+    troca = await ana.put("/usuarios/eu/imagem", files={"arquivo": ("foto.png", PNG, "image/png")})
+    assert troca.status_code == 507
+    bruno = await registrar(
+        novo_cliente(), imagem=("foto.png", PNG, "image/png"), username="bruno", email="bruno@exemplo.com"
+    )
+    assert bruno.status_code == 507
+    async with SessionLocal() as db:
+        assert await db.scalar(select(func.count()).select_from(Usuario)) == 1  # só a conta da ana
+    assert imagens_no_disco() == []
+
+
+async def test_registro_enviado_por_outro_site_e_recusado(cliente):
+    # Um formulário de outro site, enviado sem o visitante perceber, não pode criar a conta
+    # nem logar o visitante nela (CSRF de login).
+    for site in ("cross-site", "same-site"):
+        r = await cliente.post(
+            "/auth/registro", data=dados(), files={"imagem": ("foto.png", PNG, "image/png")},
+            headers={"Sec-Fetch-Site": site},
+        )
+        assert r.status_code == 403
+    assert COOKIE not in cliente.cookies and imagens_no_disco() == []
+    async with SessionLocal() as db:
+        assert await db.scalar(select(func.count()).select_from(Usuario)) == 0
+
+    # O Swagger e telas servidas pela própria aplicação enviam "same-origin".
+    r = await cliente.post("/auth/registro", data=dados(), headers={"Sec-Fetch-Site": "same-origin"})
+    assert r.status_code == 201
+
+
+async def test_registro_recusado_no_banco_apaga_a_imagem(novo_cliente, monkeypatch):
+    await registrar(novo_cliente())
+
+    async def sem_conferencia(*_args, **_kwargs):
+        return None
+
+    # Simula dois cadastros simultâneos: a conferência passa e o banco recusa o username repetido.
+    monkeypatch.setattr(rotas_auth, "_conferir_disponibilidade", sem_conferencia)
+    repetido = await registrar(novo_cliente(), imagem=("foto.png", PNG, "image/png"))
+    assert repetido.status_code == 409
+    assert imagens_no_disco() == []
 
 
 async def test_imagem_de_um_usuario_nao_aparece_para_outro(novo_cliente):

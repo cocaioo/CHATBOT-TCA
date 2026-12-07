@@ -53,6 +53,28 @@ def para_gemini(mensagens: Mensagens):
     return sistema, conteudos
 
 
+# Falhas temporárias que valem nova tentativa: 503 ("alta demanda", comum no Gemini), 500,
+# 502, 504 e 408. O 429 (cota de requisições esgotada) fica de fora: a cota por minuto ou
+# por dia não se renova nos poucos segundos da espera, e insistir só atrasa o erro.
+CODIGOS_REPETIDOS = (408, 500, 502, 503, 504)
+
+
+def opcoes_http():
+    from google.genai import types
+
+    return types.HttpOptions(
+        # A instrução de sistema (system_instruction) só é aceita na versão v1beta da
+        # API; na v1, padrão desta versão do SDK, a chamada é recusada com erro 400.
+        api_version="v1beta",
+        timeout=int(config.llm_timeout_segundos * 1000),
+        # Repete após 1 a 2 s e depois 2 a 3 s. A rota limita o tempo total (LLM_TIMEOUT_SEGUNDOS).
+        retry_options=types.HttpRetryOptions(
+            attempts=config.llm_tentativas, initial_delay=1.0, max_delay=4.0,
+            http_status_codes=list(CODIGOS_REPETIDOS),
+        ),
+    )
+
+
 class LLMGemini:
     """Cliente do Gemini pelo SDK oficial `google-genai`."""
 
@@ -64,15 +86,7 @@ class LLMGemini:
             )
         from google import genai
 
-        self.cliente = genai.Client(
-            api_key=config.gemini_api_key,
-            http_options={
-                # A instrução de sistema (system_instruction) só é aceita na versão v1beta da
-                # API; na v1, padrão desta versão do SDK, a chamada é recusada com erro 400.
-                "api_version": "v1beta",
-                "timeout": int(config.llm_timeout_segundos * 1000),
-            },
-        )
+        self.cliente = genai.Client(api_key=config.gemini_api_key, http_options=opcoes_http())
 
     def _configuracao(self, sistema: str | None):
         from google.genai import types

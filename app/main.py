@@ -24,9 +24,9 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 DESCRICAO = """
 Aplicação web de resumo de documentos PDF com o modelo Gemini.
 
-**Autenticação:** `POST /auth/registro` cadastra e já entra logado; `POST /auth/login` aceita
-username ou email. A sessão de login fica no cookie `sessao_usuario` (`HttpOnly`, válido por
-7 dias). Pelo Swagger, o navegador envia o cookie sozinho.
+**Autenticação:** `POST /auth/registro` (formulário, com imagem de perfil opcional) cadastra e
+já entra logado; `POST /auth/login` aceita username ou email. A sessão de login fica no cookie
+`sessao_usuario` (`HttpOnly`, válido por 7 dias). Pelo Swagger, o navegador envia o cookie sozinho.
 `POST /auth/logout` encerra a sessão no servidor.
 
 **Arquivos:** `POST /arquivos?nome=<nome>.pdf` recebe o PDF (até 50 MB) direto no corpo da
@@ -36,7 +36,7 @@ Cada usuário tem uma cota de 500 MB em arquivos.
 **Resumos:** `POST /resumos/arquivo` com `{"arquivo_id": "..."}` extrai o texto do PDF, gera o
 resumo com o modelo e o guarda. `POST /resumos/integrado` com `{"arquivo_ids": [...]}` (de 2 a 10
 PDFs) gera um único resumo consolidado. O resumo continua disponível mesmo depois que os PDFs são
-excluídos.
+excluídos. `GET /resumos?arquivo_id=...` lista só os resumos que usaram um PDF.
 
 Com `curl`, mantenha os cookies entre chamadas (`curl -c cookies.txt -b cookies.txt ...`).
 """
