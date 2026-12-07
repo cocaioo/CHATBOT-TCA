@@ -3,3 +3,6 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["."]
 testpaths = ["tests"]
+# Os testes de qualidade chamam o Gemini de verdade (pagos): só rodam com `pytest -m qualidade`.
+addopts = "-m 'not qualidade'"
+markers = ["qualidade: testes de qualidade dos resumos com o Gemini de verdade (pytest -m qualidade)"]
