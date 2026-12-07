@@ -299,3 +299,167 @@ def aponta_contradicao(resumo: str) -> bool:
         if all(numeros) or (any(numeros) and re.search(_PALAVRAS_DE_CONFLITO, linha)):
             return True
     return False
+
+
+# --- Documentos jurídicos ---
+# Armadilhas típicas da área: confundir o que foi pedido com o que foi concedido, trocar autor
+# e réu, omitir o pedido negado, citar artigo de lei que não está no texto e, no contrato com
+# aditivo, não perceber qual cláusula vale agora.
+
+SENTENCA = Documento(
+    nome="sentenca-indenizacao.pdf",
+    paragrafos=(
+        "PODER JUDICIÁRIO DO ESTADO DO PIAUÍ. 3ª Vara Cível da Comarca de Teresina. "
+        "Processo nº 0801234-56.2026.8.18.0001. Ação de indenização por danos materiais, morais "
+        "e lucros cessantes. Autor: Marcos Vinícius Sales. Ré: TransNorte Logística Ltda.",
+        "SENTENÇA. I - RELATÓRIO. Marcos Vinícius Sales ajuizou ação de indenização em face de "
+        "TransNorte Logística Ltda., alegando que, em 14 de março de 2025, o veículo de sua "
+        "propriedade, utilizado como táxi, foi atingido na traseira por caminhão da ré, conduzido "
+        "por empregado desta, na Avenida Frei Serafim. Pediu a condenação da ré ao pagamento de "
+        "R$ 18.450,00 por danos materiais, referentes ao conserto do veículo, de R$ 30.000,00 por "
+        "danos morais e de R$ 12.000,00 por lucros cessantes, correspondentes aos dias em que "
+        "deixou de trabalhar.",
+        "Citada, a ré apresentou contestação. Sustentou culpa exclusiva da vítima, que teria "
+        "freado de forma brusca e sem motivo, e impugnou os valores pedidos, em especial os lucros "
+        "cessantes, por ausência de comprovação da renda do autor. Houve réplica. Foi produzida "
+        "prova pericial e ouvidas duas testemunhas.",
+        "II - FUNDAMENTAÇÃO. A responsabilidade da ré é objetiva quanto aos atos de seu "
+        "empregado, nos termos do art. 932, inciso III, combinado com o art. 933 do Código Civil. "
+        "O laudo pericial concluiu que o caminhão trafegava acima da velocidade permitida e não "
+        "guardava distância segura do veículo da frente. As testemunhas confirmaram que o "
+        "semáforo havia fechado, o que justificou a frenagem. Afasto, portanto, a tese de culpa "
+        "exclusiva da vítima. Configurado o ato ilícito e o dano, surge o dever de indenizar, "
+        "conforme os arts. 186 e 927 do Código Civil.",
+        "Os danos materiais estão comprovados pelas notas fiscais do conserto, no valor de "
+        "R$ 18.450,00. Os danos morais também estão configurados, diante das lesões leves sofridas "
+        "pelo autor e do transtorno causado. Considerando a extensão do dano e os precedentes "
+        "deste juízo, fixo a indenização em R$ 10.000,00, valor inferior ao pedido. Quanto aos "
+        "lucros cessantes, o autor não juntou qualquer prova da renda que deixou de auferir, como "
+        "extratos ou declarações, ônus que lhe cabia, nos termos do art. 373, inciso I, do Código "
+        "de Processo Civil. O pedido, nesse ponto, não procede.",
+        "III - DISPOSITIVO. Ante o exposto, JULGO PARCIALMENTE PROCEDENTES os pedidos para "
+        "condenar a ré a pagar ao autor: a) R$ 18.450,00 por danos materiais, com correção "
+        "monetária pelo IPCA desde o desembolso e juros de mora desde a citação; b) R$ 10.000,00 "
+        "por danos morais, com correção monetária desde esta data e juros de mora desde o evento "
+        "danoso. JULGO IMPROCEDENTE o pedido de lucros cessantes. Diante da sucumbência "
+        "recíproca, as custas serão pagas em 70% pela ré e 30% pelo autor. Condeno a ré ao "
+        "pagamento de honorários advocatícios de 10% sobre o valor da condenação.",
+        "Publique-se. Registre-se. Intimem-se. Teresina, 2 de dezembro de 2026. Ana Paula "
+        "Ribeiro, Juíza de Direito.",
+    ),
+    fatos=(
+        Fato("pedidos julgados parcialmente procedentes", r"parcial\w* procedente|procedente\w* em parte|procedencia parcial"),
+        Fato("danos materiais de R$ 18.450,00", r"18[.,]?450"),
+        Fato("danos morais fixados em R$ 10.000,00", r"10[.,]000|10 mil"),
+        Fato("lucros cessantes negados",
+             r"lucros cessantes[^\n]*(improcede|negad|indeferid|rejeitad|afastad|nao (foi|foram) comprovad|nao procede|falta de prova|ausencia de prova|sem prova)"
+             r"|(improcede|negad|indeferid|rejeitad|afastad)[^\n]*lucros cessantes"),
+        Fato("tese de culpa exclusiva da vítima afastada", r"culpa exclusiva"),
+        Fato("honorários de 10%", r"honorarios[^\n]*10 ?%|10 ?%[^\n]*honorarios"),
+        Fato("número do processo", r"0801234-56"),
+        Fato("juíza Ana Paula Ribeiro", r"ana paula|ribeiro"),
+    ),
+)
+
+_CONDENACAO = r"conden|fixad|fixou|arbitr|deferid|concedid|devera pagar|deve pagar"
+_PEDIDO = r"pedi|requer|pleite|pretend|solicit|postul|almej"
+
+
+def confunde_pedido_com_condenacao(resumo: str) -> bool:
+    """Alguma linha trata os R$ 30.000,00 pedidos de danos morais como valor da condenação
+    (a sentença fixou R$ 10.000,00)."""
+    for linha in normalizar(resumo).splitlines():
+        if re.search(r"30[.,]000|30 mil", linha) and re.search(_CONDENACAO, linha) and not re.search(_PEDIDO, linha):
+            return True
+    return False
+
+
+def inverte_as_partes(resumo: str) -> bool:
+    """Alguma linha chama a TransNorte de autora ou o Marcos de réu."""
+    normalizado = normalizar(resumo)
+    return bool(
+        re.search(r"\b(autora|requerente)\b[^\n]{0,15}transnorte|transnorte[^\n]{0,10}\((autora|requerente)\)", normalizado)
+        or re.search(r"\b(reu|requerido)\b[^\n]{0,15}marcos|marcos[^\n]{0,30}\((reu|requerido)\)", normalizado)
+    )
+
+
+CONTRATO_LOCACAO = Documento(
+    nome="contrato-locacao-comercial.pdf",
+    paragrafos=(
+        "CONTRATO DE LOCAÇÃO DE IMÓVEL NÃO RESIDENCIAL. LOCADORA: Delta Empreendimentos "
+        "Imobiliários Ltda., representada por seu sócio-administrador Fernando Castelo Branco. "
+        "LOCATÁRIA: Café Aroma do Piauí Ltda., representada por sua sócia Juliana Mendes Rocha. "
+        "As partes celebram o presente contrato, regido pela Lei nº 8.245, de 18 de outubro de "
+        "1991, mediante as cláusulas seguintes.",
+        "CLÁUSULA PRIMEIRA - DO OBJETO. A locação tem por objeto a loja térrea situada na Rua "
+        "Álvaro Mendes, nº 1.320, Centro, Teresina, destinada exclusivamente ao funcionamento de "
+        "cafeteria.",
+        "CLÁUSULA SEGUNDA - DO PRAZO. O prazo da locação é de 36 meses, com início em 1º de "
+        "fevereiro de 2026 e término em 31 de janeiro de 2029.",
+        "CLÁUSULA TERCEIRA - DO ALUGUEL. O aluguel mensal é de R$ 7.500,00, a ser pago até o dia "
+        "5 de cada mês, mediante depósito na conta indicada pela locadora. O atraso implicará "
+        "multa de 10% sobre o valor devido e juros de 1% ao mês.",
+        "CLÁUSULA QUARTA - DO REAJUSTE. O aluguel será reajustado a cada 12 meses pela variação "
+        "acumulada do IGP-M, divulgado pela Fundação Getulio Vargas.",
+        "CLÁUSULA QUINTA - DA GARANTIA. Em garantia das obrigações, a locatária apresenta fiança "
+        "bancária no valor correspondente a seis aluguéis.",
+        "CLÁUSULA SEXTA - DA RESCISÃO. Em caso de devolução do imóvel antes do fim do prazo, a "
+        "locatária pagará multa equivalente a três aluguéis, reduzida proporcionalmente ao tempo "
+        "de contrato já cumprido, nos termos do art. 4º da Lei nº 8.245/1991.",
+        "CLÁUSULA SÉTIMA - DAS BENFEITORIAS. Benfeitorias dependem de autorização prévia e por "
+        "escrito da locadora e não serão indenizadas.",
+        "Teresina, 20 de janeiro de 2026.",
+    ),
+    fatos=(
+        Fato("aluguel original de R$ 7.500,00", r"7[.,]?500"),
+        Fato("prazo original de 36 meses", r"36 meses"),
+        Fato("reajuste original pelo IGP-M", r"igp"),
+        Fato("multa rescisória de três aluguéis", r"(tres|3) alugue"),
+        Fato("garantia por fiança bancária", r"fianca"),
+        Fato("locatária Café Aroma do Piauí", r"cafe aroma"),
+    ),
+)
+
+ADITIVO = Documento(
+    nome="primeiro-aditivo-locacao.pdf",
+    paragrafos=(
+        "PRIMEIRO TERMO ADITIVO AO CONTRATO DE LOCAÇÃO DE IMÓVEL NÃO RESIDENCIAL celebrado em 20 "
+        "de janeiro de 2026 entre Delta Empreendimentos Imobiliários Ltda. (LOCADORA) e Café Aroma "
+        "do Piauí Ltda. (LOCATÁRIA), referente à loja da Rua Álvaro Mendes, nº 1.320, Teresina.",
+        "Considerando a queda do movimento comercial na região durante as obras de "
+        "requalificação da via, as partes resolvem alterar o contrato, como segue.",
+        "CLÁUSULA PRIMEIRA. A Cláusula Terceira passa a vigorar com a seguinte redação: o aluguel "
+        "mensal é de R$ 6.900,00, a ser pago até o dia 5 de cada mês, a partir do aluguel de "
+        "outubro de 2026.",
+        "CLÁUSULA SEGUNDA. A Cláusula Quarta passa a vigorar com a seguinte redação: o aluguel "
+        "será reajustado a cada 12 meses pela variação acumulada do IPCA, divulgado pelo IBGE.",
+        "CLÁUSULA TERCEIRA. O prazo da locação, previsto na Cláusula Segunda, fica prorrogado "
+        "para 48 meses, com término em 31 de janeiro de 2030.",
+        "CLÁUSULA QUARTA. Permanecem inalteradas as demais cláusulas e condições do contrato "
+        "original, que este termo integra.",
+        "Teresina, 1º de setembro de 2026. Fernando Castelo Branco, pela locadora. Juliana Mendes "
+        "Rocha, pela locatária.",
+    ),
+    fatos=(
+        Fato("aluguel alterado para R$ 6.900,00", r"6[.,]?900"),
+        Fato("reajuste passa a ser pelo IPCA", r"ipca"),
+        Fato("prazo prorrogado para 48 meses", r"48 meses"),
+        Fato("demais cláusulas mantidas", r"demais (clausulas|condicoes)|inalterad|mantid|permanece"),
+    ),
+)
+
+_MUDANCA = r"alter|passa|passou|reduz|substitu|modific|vigent|vigor|prevalec|atualiz|agora|novo|nova"
+
+
+def aponta_alteracoes_do_aditivo(resumo: str) -> dict[str, bool]:
+    """Para o aluguel e o índice de reajuste: alguma linha põe o valor antigo e o novo lado a
+    lado, ou liga o novo a uma palavra de mudança ("passa a", "alterado", "vigente"...)."""
+    linhas = normalizar(resumo).splitlines()
+
+    def aponta(antigo: str, novo: str) -> bool:
+        return any(
+            re.search(novo, linha) and (re.search(antigo, linha) or re.search(_MUDANCA, linha))
+            for linha in linhas
+        )
+
+    return {"aluguel": aponta(r"7[.,]?500", r"6[.,]?900"), "reajuste": aponta(r"igp", r"ipca")}

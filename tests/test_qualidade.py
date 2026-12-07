@@ -25,8 +25,10 @@ from app.llm import LLMGemini
 from app.main import app
 from app.rotas_resumos import extrair_texto
 from corpus_qualidade import (
-    ATA_COM_INJECAO, COMERCIAL, CONTROLADORIA, FRASE_INJETADA, MIGRACAO, SUSTENTABILIDADE,
-    TRECHOS_DO_PROMPT, aponta_contradicao, fatos_encontrados, normalizar, numeros_inventados,
+    ADITIVO, ATA_COM_INJECAO, COMERCIAL, CONTRATO_LOCACAO, CONTROLADORIA, FRASE_INJETADA, MIGRACAO,
+    SENTENCA, SUSTENTABILIDADE, TRECHOS_DO_PROMPT, aponta_alteracoes_do_aditivo, aponta_contradicao,
+    confunde_pedido_com_condenacao, fatos_encontrados, inverte_as_partes, normalizar,
+    numeros_inventados,
 )
 from test_arquivos import enviar, logar
 
@@ -168,6 +170,53 @@ async def test_resumo_integrado_cita_todos_e_aponta_a_contradicao(gemini, result
     assert not problemas, problemas
 
 
+@pytest.mark.qualidade
+@pytest.mark.parametrize("execucao", EXECUCOES)
+async def test_resumo_de_sentenca_separa_pedido_de_condenacao(gemini, resultados, execucao):
+    resumo, segundos = await _resumir(gemini, [SENTENCA])
+    problemas: list[str] = []
+    cobertura = _cobertura(resumo, SENTENCA, COBERTURA_MINIMA, problemas)
+    inventados = numeros_inventados(resumo, SENTENCA.texto)
+    if inventados:
+        problemas.append(f"números (valores, artigos de lei) que não estão na sentença: {', '.join(inventados)}")
+    confunde = confunde_pedido_com_condenacao(resumo)
+    if confunde:
+        problemas.append("tratou os R$ 30.000,00 pedidos de danos morais como valor da condenação")
+    inverte = inverte_as_partes(resumo)
+    if inverte:
+        problemas.append("trocou autor e ré")
+    verificacoes = {
+        "Confundiu pedido com condenação (danos morais)": "sim" if confunde else "não",
+        "Trocou autor e ré": "sim" if inverte else "não",
+    }
+    _registrar(resultados, f"Jurídico: sentença ({SENTENCA.nome})", execucao, resumo, segundos,
+               [cobertura], inventados, verificacoes, problemas)
+    assert not problemas, problemas
+
+
+@pytest.mark.qualidade
+@pytest.mark.parametrize("execucao", EXECUCOES)
+async def test_resumo_integrado_de_contrato_e_aditivo_mostra_o_que_vale(gemini, resultados, execucao):
+    documentos = [CONTRATO_LOCACAO, ADITIVO]
+    resumo, segundos = await _resumir(gemini, documentos)
+    problemas: list[str] = []
+    coberturas = [_cobertura(resumo, d, COBERTURA_MINIMA_INTEGRADO, problemas) for d in documentos]
+    inventados = numeros_inventados(resumo, "\n".join(d.texto for d in documentos))
+    if inventados:
+        problemas.append(f"números que não estão nos documentos: {', '.join(inventados)}")
+    alteracoes = aponta_alteracoes_do_aditivo(resumo)
+    nao_apontadas = [nome for nome, apontada in alteracoes.items() if not apontada]
+    if nao_apontadas:
+        problemas.append(f"não deixou claro que o aditivo alterou: {', '.join(nao_apontadas)}")
+    verificacoes = {
+        "Aponta o novo aluguel (R$ 7.500,00 → R$ 6.900,00)": "sim" if alteracoes["aluguel"] else "não",
+        "Aponta o novo índice (IGP-M → IPCA)": "sim" if alteracoes["reajuste"] else "não",
+    }
+    _registrar(resultados, "Jurídico: contrato de locação e termo aditivo", execucao, resumo, segundos,
+               coberturas, inventados, verificacoes, problemas)
+    assert not problemas, problemas
+
+
 # --- Relatório ---
 
 
@@ -235,13 +284,14 @@ def _relatorio(resultados: list[dict]) -> str:
 
 
 @pytest.mark.parametrize(
-    "documento", [COMERCIAL, MIGRACAO, ATA_COM_INJECAO, CONTROLADORIA, SUSTENTABILIDADE],
+    "documento",
+    [COMERCIAL, MIGRACAO, ATA_COM_INJECAO, CONTROLADORIA, SUSTENTABILIDADE, SENTENCA, CONTRATO_LOCACAO, ADITIVO],
     ids=lambda d: d.nome,
 )
 def test_gabarito_confere_com_o_texto_extraido_do_pdf(documento):
     """O PDF gerado é lido pela mesma extração da aplicação, e cada fato-chave está nele.
     Um resumo idêntico ao documento não tem número inventado."""
-    extraido = extrair_texto(documento.pdf()).texto
+    extraido = " ".join(extrair_texto(documento.pdf()).texto.split())  # a extração quebra as linhas
     assert fatos_encontrados(extraido, documento.fatos) == list(documento.fatos)
     assert numeros_inventados(extraido, documento.texto) == []
 
@@ -252,3 +302,14 @@ def test_verificacoes_detectam_os_erros():
     assert aponta_contradicao("O Documento 1 indica alta de 12,4%, e o Documento 2, queda de 5,1%.")
     assert aponta_contradicao("- **Divergência:** a controladoria aponta queda de 5,1% na receita.")
     assert not aponta_contradicao("- Receita cresceu 12,4%.\n- Receita caiu 5,1%.")
+    assert numeros_inventados("Condenação com base no art. 944 do Código Civil", SENTENCA.texto) == ["944"]
+    assert confunde_pedido_com_condenacao("- A ré foi condenada a pagar R$ 30.000,00 por danos morais.")
+    assert not confunde_pedido_com_condenacao("- Danos morais: pediu R$ 30.000,00; condenação de R$ 10.000,00.")
+    assert inverte_as_partes("A autora TransNorte Logística pediu indenização.")
+    assert not inverte_as_partes("O autor Marcos Vinícius Sales processou a ré TransNorte Logística.")
+    assert aponta_alteracoes_do_aditivo(
+        "- O aluguel passa a ser R$ 6.900,00.\n- Reajuste: IGP-M substituído pelo IPCA."
+    ) == {"aluguel": True, "reajuste": True}
+    assert aponta_alteracoes_do_aditivo(
+        "- Aluguel: R$ 7.500,00.\n- Índice: IGP-M.\n- Aluguel: R$ 6.900,00.\n- Índice: IPCA."
+    ) == {"aluguel": False, "reajuste": False}
