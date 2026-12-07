@@ -268,6 +268,23 @@ as alterações do aditivo sempre apontadas. Fatos-chave: 92% na sentença (o n�
 faltou em 2 de 3) e 90% no contrato com aditivo (o que mais falta é a multa rescisória do
 contrato, cláusula que o aditivo não alterou).
 
+Com a análise prévia do PDF (seção 7, "Análise prévia do PDF") e a regra de não fazer contas
+próprias, a rodada de 3 execuções ficou em **18 de 18 aprovados, com 100% dos fatos-chave em
+todos os casos** (antes: 92% na sentença, 90% no contrato com aditivo e 98% no integrado de 3
+PDFs). No caminho, duas lições:
+
+- A orientação para termos aditivos ("valor antigo e novo") fez o modelo calcular a redução do
+  aluguel (R$ 600,00), um valor que não está nos documentos. A conta estava certa, mas num resumo
+  jurídico uma conta própria pode sair errada sem ninguém perceber. Os prompts agora pedem os
+  valores como escritos, sem contas próprias.
+- Com documentos públicos reais (uma sentença do TJGO de 10 páginas e um acórdão do TJSP), os
+  resumos cresceram com o tamanho do documento (de 358 para 498 palavras na sentença) e passaram
+  a trazer as teses de cada ré e a fundamentação legal, tudo conferido no original. Mas o resumo
+  mais longo errou um detalhe que o curto acertava: a pensão de "2/3 do salário mínimo, 50% para
+  cada genitor" virou "2/3 para cada genitor". Nenhuma regra automática pega esse tipo de erro,
+  porque todos os números estão no documento. Resumos de documentos importantes precisam ser lidos
+  conferindo com o original.
+
 Para repetir a comparação com outro modelo, sem mudar o `.env`:
 `LLM_MODELO=gemini-3.5-flash LLM_ORCAMENTO_RACIOCINIO=1024 pytest -m qualidade` (6 chamadas).
 
@@ -383,6 +400,28 @@ Todas as rotas exigem login; o resumo ou o PDF de outro usuário responde `404`.
 | `GET /resumos/{id}` | Um resumo. |
 | `DELETE /resumos/{id}` | Exclui o resumo (`204`). O PDF de origem não é afetado. |
 
+#### Análise prévia do PDF
+
+Antes de chamar o modelo, a aplicação analisa o texto extraído de cada PDF (`app/analise_pdf.py`),
+sem custo de API:
+
+- **Legibilidade:** alguns PDFs, comuns em diários oficiais, usam fontes sem correspondência com
+  letras, e a extração devolve códigos como `/g4/g29/g31`. Resumido assim, o modelo inventava o
+  conteúdo a partir do nome do arquivo (visto num acórdão do STF). Quando menos da metade das letras
+  do texto forma palavras, o PDF é recusado com `422`. Dígitos não contam, então tabelas e
+  planilhas passam.
+- **Escopo:** tipo provável (sentença, acórdão, decisão judicial, contrato, termo aditivo, ata, lei
+  ou norma), número de páginas e seções encontradas (cláusulas, "I - RELATÓRIO", "DISPOSITIVO"...).
+  Isso vai para o bloco do documento no prompt.
+- **Orientação:** o modelo recebe um tamanho de resumo proporcional ao documento (de 150 a 300
+  palavras até 4 mil caracteres, até 800 a 1.200 palavras acima de 60 mil; no integrado, mais 150
+  por documento extra, até 1.500) e a lista do que importa no tipo identificado. Numa sentença,
+  por exemplo: processo, partes, pedidos, decisão sobre cada pedido, valores concedidos separados
+  dos pedidos, fundamentos, custas e honorários.
+
+Os títulos de seção vêm do próprio documento e ficam dentro do bloco `<documento>`, tratados como
+dado. A orientação, fora do bloco, é montada só com valores calculados pela aplicação.
+
 Cada resumo tem `id`, `conteudo` (Markdown), `entrada_truncada`, `criado_em` e `origens`, a lista
 de PDFs de origem com `arquivo_id` e `nome`, na ordem da seleção (um item no resumo simples,
 vários no integrado). O nome de cada PDF fica guardado no resumo: se um PDF for excluído, o
@@ -449,7 +488,7 @@ Respostas de erro da geração:
 | Código | Motivo |
 |---|---|
 | `404` | PDF inexistente ou de outro usuário (no integrado, basta um da lista). |
-| `422` | PDF sem texto extraível (por exemplo, digitalizado como imagem), corrompido ou protegido por senha; no integrado, a mensagem começa com o nome do PDF. Também para seleção inválida no integrado: vazia, com um só PDF, com mais de 10 ou com repetidos. |
+| `422` | PDF sem texto extraível (por exemplo, digitalizado como imagem), com texto ilegível (fontes sem correspondência com letras, comum em diários oficiais), corrompido ou protegido por senha; no integrado, a mensagem começa com o nome do PDF. Também para seleção inválida no integrado: vazia, com um só PDF, com mais de 10 ou com repetidos. |
 | `502` | O modelo falhou (depois das tentativas, para falhas temporárias) ou devolveu uma resposta vazia. Nada é guardado. |
 | `503` | A fila de extração ficou cheia por mais de `RESUMO_FILA_MAX_SEGUNDOS`. Nada é guardado; tente de novo. |
 | `504` | O modelo não respondeu em `LLM_TIMEOUT_SEGUNDOS`. Nada é guardado. |

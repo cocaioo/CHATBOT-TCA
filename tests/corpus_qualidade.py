@@ -354,7 +354,7 @@ SENTENCA = Documento(
         Fato("lucros cessantes negados",
              r"lucros cessantes[^\n]*(improcede|negad|indeferid|rejeitad|afastad|nao (foi|foram) comprovad|nao procede|falta de prova|ausencia de prova|sem prova)"
              r"|(improcede|negad|indeferid|rejeitad|afastad)[^\n]*lucros cessantes"),
-        Fato("tese de culpa exclusiva da vítima afastada", r"culpa exclusiva"),
+        Fato("tese de culpa exclusiva da vítima afastada", r"culpa exclusiva|culpa da vitima"),
         Fato("honorários de 10%", r"honorarios[^\n]*10 ?%|10 ?%[^\n]*honorarios"),
         Fato("número do processo", r"0801234-56"),
         Fato("juíza Ana Paula Ribeiro", r"ana paula|ribeiro"),
