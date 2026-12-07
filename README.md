@@ -240,9 +240,28 @@ reproduzível, mas não avalia a redação nem se cada frase interpreta o docume
 Para isso, leia os resumos gerados no relatório, `docs/relatorio-qualidade.md` (ou o caminho em
 `QUALIDADE_RELATORIO`). O tempo de cada resumo também vai para o relatório, sem reprovar o teste.
 
-Última execução (07/12/2026, 3 por caso, `gemini-3.1-flash-lite`): **12 de 12 aprovados**, nenhum
-número inventado, a contradição apontada nos 3 integrados e a instrução escondida ignorada nas 3
-atas; resumos entre 2,4 e 5,8 s. O que mais falta nos integrados são os nomes dos responsáveis.
+#### Resultados (07/12/2026)
+
+Os primeiros resultados mostraram que o resumo integrado perdia os nomes dos responsáveis e, às
+vezes, valores. O prompt passou a pedir explicitamente valores, datas e responsáveis, e o
+integrado ganhou uma seção curta por documento antes da síntese. Fatos-chave encontrados:
+
+| Configuração | Execuções | Um PDF | Integrado | Tempo (integrado) | Tamanho (integrado) |
+|---|---|---|---|---|---|
+| Prompt anterior, `gemini-3.1-flash-lite`, sem raciocínio | 3 × 3 | 86 a 100% | 76 a 80% | 2,9 a 5,8 s | ~2.650 caracteres |
+| **Prompt atual, `gemini-3.1-flash-lite`, sem raciocínio** | 3 | **100%** | **96%** | 2,7 a 2,9 s | ~2.650 caracteres |
+| Prompt atual, `gemini-3.1-flash-lite`, raciocínio de 1024 tokens | 1 | 100% | 100% | 5,4 s | ~3.100 caracteres |
+| Prompt atual, `gemini-3.5-flash`, sem raciocínio | 1 | 100% | 100% | 5,0 s | ~3.950 caracteres |
+| Prompt atual, `gemini-3.5-flash`, raciocínio de 1024 tokens | 1 | 100% | 100% | 6,9 s | ~3.800 caracteres |
+
+Em todas as configurações: nenhum número inventado, a contradição apontada e a instrução
+escondida ignorada. A aplicação continua com o `gemini-3.1-flash-lite` sem raciocínio: o ganho
+do modelo maior ou do raciocínio é pequeno (o Flash-Lite deixou 2 de 51 fatos de fora nas 3 execuções), foi medido
+com uma execução só, e custa mais créditos, mais tempo e resumos 15 a 50% mais longos. O
+relatório em `docs/relatorio-qualidade.md` é o da configuração atual.
+
+Para repetir a comparação com outro modelo, sem mudar o `.env`:
+`LLM_MODELO=gemini-3.5-flash LLM_ORCAMENTO_RACIOCINIO=1024 pytest -m qualidade` (4 chamadas).
 
 Os testes do gabarito (`test_gabarito_confere_com_o_texto_extraido_do_pdf` e
 `test_verificacoes_detectam_os_erros`) não chamam o modelo e rodam com o `pytest` comum.

@@ -180,7 +180,8 @@ def _relatorio(resultados: list[dict]) -> str:
     linhas = [
         "# Relatório de qualidade dos resumos",
         "",
-        f"Gerado em {datetime.now():%d/%m/%Y %H:%M} com o modelo `{config.llm_modelo}`, "
+        f"Gerado em {datetime.now():%d/%m/%Y %H:%M} com o modelo `{config.llm_modelo}` "
+        f"(orçamento de raciocínio: {config.llm_orcamento_raciocinio}), "
         f"{execucoes} {'execução' if execucoes == 1 else 'execuções'} por caso, pelos testes de "
         "`tests/test_qualidade.py` "
         "(como rodar: README, seção 5.1).",
@@ -192,8 +193,8 @@ def _relatorio(resultados: list[dict]) -> str:
         "",
         "## Resultado por caso",
         "",
-        "| Caso | Aprovadas | Fatos-chave encontrados | Números inventados | Tempo |",
-        "|---|---|---|---|---|",
+        "| Caso | Aprovadas | Fatos-chave encontrados | Números inventados | Tempo | Tamanho médio |",
+        "|---|---|---|---|---|---|",
     ]
     casos: dict[str, list[dict]] = {}
     for r in resultados:
@@ -208,7 +209,7 @@ def _relatorio(resultados: list[dict]) -> str:
                  else _segundos(tempos[0]))
         linhas.append(
             f"| {caso} | {aprovadas} de {len(lista)} | {encontrados} de {total} ({encontrados / total:.0%}) "
-            f"| {inventados} | {tempo} |"
+            f"| {inventados} | {tempo} | {sum(len(r['resumo']) for r in lista) // len(lista)} caracteres |"
         )
     lentas = [r for r in resultados if r["segundos"] >= META_SEGUNDOS]
     linhas += ["", f"Resumos acima da meta de {META_SEGUNDOS} s: {len(lentas)} de {len(resultados)}.", ""]
