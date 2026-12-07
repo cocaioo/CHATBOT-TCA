@@ -6,7 +6,7 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from .db import engine
@@ -14,7 +14,6 @@ from .llm import criar_llm
 from .monitoramento import coletar_metricas, laco_instancia, laco_metricas
 from .models import Base
 from .retencao import laco_limpeza
-from .rotas import router
 from .rotas_arquivos import recuperar_exclusoes_incompletas, remover_envios_incompletos
 from .rotas_arquivos import router as router_arquivos
 from .rotas_auth import router_auth, router_usuarios
@@ -23,11 +22,11 @@ from .rotas_resumos import router as router_resumos
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 DESCRICAO = """
-Chatbot multiusuário com histórico persistente por conversa.
+Aplicação web de resumo de documentos PDF com o modelo Gemini.
 
 **Autenticação:** `POST /auth/registro` cadastra e já entra logado; `POST /auth/login` aceita
 username ou email. A sessão de login fica no cookie `sessao_usuario` (`HttpOnly`, válido por
-7 dias), separado do cookie da conversa. Pelo Swagger, o navegador envia o cookie sozinho.
+7 dias). Pelo Swagger, o navegador envia o cookie sozinho.
 `POST /auth/logout` encerra a sessão no servidor.
 
 **Arquivos:** `POST /arquivos?nome=<nome>.pdf` recebe o PDF (até 50 MB) direto no corpo da
@@ -39,17 +38,7 @@ resumo com o modelo e o guarda. `POST /resumos/integrado` com `{"arquivo_ids": [
 PDFs) gera um único resumo consolidado. O resumo continua disponível mesmo depois que os PDFs são
 excluídos.
 
-**Sessão:** cada cliente tem uma única conversa, identificada por um cookie de sessão
-(`HttpOnly`, válido por 1 hora sem atividade). Pelo Swagger, o navegador guarda e envia o
-cookie automaticamente: basta usar os endpoints abaixo. Com `curl`, mantenha os cookies entre
-chamadas (`curl -c cookies.txt -b cookies.txt ...`).
-
-**Nova conversa:** `POST /conversa/nova` troca o cookie e interrompe a geração anterior.
-O histórico anterior permanece no banco até expirar.
-
-**Perguntas:** `POST /conversa/mensagens` responde por SSE (`text/event-stream`). O Swagger mostra
-a resposta completa ao final; clientes de stream a recebem em partes. Enquanto uma resposta está
-sendo gerada, outra pergunta na mesma conversa recebe HTTP 409.
+Com `curl`, mantenha os cookies entre chamadas (`curl -c cookies.txt -b cookies.txt ...`).
 """
 
 
@@ -74,7 +63,7 @@ async def lifespan(app: FastAPI):
     await engine.dispose()
 
 
-app = FastAPI(title="Chatbot TCA", description=DESCRICAO, version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="Resumo de Documentos TCA", description=DESCRICAO, version="0.1.0", lifespan=lifespan)
 
 
 @app.exception_handler(RequestValidationError)
@@ -90,7 +79,6 @@ app.include_router(router_auth)
 app.include_router(router_usuarios)
 app.include_router(router_arquivos)
 app.include_router(router_resumos)
-app.include_router(router)
 
 
 @app.get("/saude", tags=["Infraestrutura"], summary="Verificar se a aplicação está no ar")
@@ -116,8 +104,9 @@ _STATIC_DIR = Path(__file__).parent / "static"
 
 
 @app.get("/", include_in_schema=False)
-async def frontend():
-    return FileResponse(_STATIC_DIR / "index.html", media_type="text/html")
+async def inicio():
+    # Até as telas do dashboard (RF-006) ficarem prontas, a página inicial é o Swagger.
+    return RedirectResponse("/docs")
 
 
 @app.get("/monitoramento", include_in_schema=False)

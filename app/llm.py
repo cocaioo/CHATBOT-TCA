@@ -9,7 +9,6 @@ a conversão para o formato do Gemini fica isolada neste módulo.
 """
 
 import asyncio
-from collections.abc import AsyncIterator
 from typing import Protocol
 
 from .config import config
@@ -18,33 +17,19 @@ Mensagens = list[dict[str, str]]
 
 
 class ClienteLLM(Protocol):
-    def gerar_stream(self, mensagens: Mensagens) -> AsyncIterator[str]: ...
-
     async def gerar(self, mensagens: Mensagens) -> str: ...
 
 
 class LLMFalso:
-    """Modelo simulado: repete a pergunta, palavra a palavra. Usado nos testes."""
+    """Modelo simulado: repete o pedido. Usado nos testes."""
 
     def __init__(self, atraso: float = 0.05) -> None:
         self.atraso = atraso
-        self.ultimo_contexto: Mensagens = []
-
-    async def _palavras(self, mensagens: Mensagens) -> AsyncIterator[str]:
-        pergunta = next((m["content"] for m in reversed(mensagens) if m["role"] == "user"), "")
-        resposta = f"[modelo simulado] Você perguntou: {pergunta}"
-        for palavra in resposta.split(" "):
-            await asyncio.sleep(self.atraso)
-            yield palavra + " "
-
-    async def gerar_stream(self, mensagens: Mensagens) -> AsyncIterator[str]:
-        self.ultimo_contexto = mensagens  # contexto da última resposta (usado nos testes)
-        async for palavra in self._palavras(mensagens):
-            yield palavra
 
     async def gerar(self, mensagens: Mensagens) -> str:
-        partes = [trecho async for trecho in self._palavras(mensagens)]
-        return "".join(partes).strip()
+        pedido = next((m["content"] for m in reversed(mensagens) if m["role"] == "user"), "")
+        await asyncio.sleep(self.atraso)
+        return f"[modelo simulado] Você perguntou: {pedido}"
 
 
 # Papéis da aplicação -> papéis do Gemini
@@ -94,18 +79,9 @@ class LLMGemini:
 
         return types.GenerateContentConfig(
             system_instruction=sistema,
-            # 0 desliga o "raciocínio" do Gemini: o primeiro trecho chega mais cedo.
+            # 0 desliga o "raciocínio" do Gemini: a resposta chega mais cedo.
             thinking_config=types.ThinkingConfig(thinking_budget=config.llm_orcamento_raciocinio),
         )
-
-    async def gerar_stream(self, mensagens: Mensagens) -> AsyncIterator[str]:
-        sistema, conteudos = para_gemini(mensagens)
-        stream = await self.cliente.aio.models.generate_content_stream(
-            model=config.llm_modelo, contents=conteudos, config=self._configuracao(sistema)
-        )
-        async for pedaco in stream:
-            if pedaco.text:
-                yield pedaco.text
 
     async def gerar(self, mensagens: Mensagens) -> str:
         sistema, conteudos = para_gemini(mensagens)

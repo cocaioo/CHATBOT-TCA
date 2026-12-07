@@ -1,10 +1,14 @@
-# Chatbot TCA
+# Resumo de Documentos TCA
 
-Chatbot multiusuário com histórico persistente por conversa, feito em Python (FastAPI +
-PostgreSQL) e usando o modelo **Gemini 3.1 Flash-Lite**, do Google. A interface é a própria API, usada pela
-documentação **Swagger**. O enunciado está em `docs/requisitos.md`, e os requisitos e decisões
-do projeto em `docs/elicitação dos requisitos.md`. Arquivos de infraestrutura (banco local e
-implantação no EC2) ficam em `infra/`.
+Aplicação web para enviar documentos PDF e gerar resumos de um arquivo ou resumos integrados de
+vários, feita em Python (FastAPI + PostgreSQL) e usando o modelo **Gemini 3.1 Flash-Lite**, do
+Google, pago com os créditos da API do Gemini da equipe. Enquanto as telas do dashboard (RF-006)
+não ficam prontas, a interface é a própria API, usada pela documentação **Swagger**. Arquivos de
+infraestrutura (banco local e implantação no EC2) ficam em `infra/`.
+
+O projeto reaproveitou a base do primeiro trabalho, um chatbot. O chat foi removido; o enunciado e
+as decisões daquele trabalho continuam em `docs/` como histórico (a escolha do modelo, por
+exemplo, está em `docs/elicitação dos requisitos.md`).
 
 ## Acesso público
 
@@ -16,7 +20,7 @@ A aplicação está publicada no AWS EC2. O uso é o mesmo descrito neste README
 | Documentação interativa (Swagger) | https://13.58.162.232/docs |
 | Verificação de funcionamento | https://13.58.162.232/saude |
 
-O acesso público exige HTTPS, porque o cookie de sessão só trafega por conexões seguras. O
+O acesso público exige HTTPS, porque o cookie de login só trafega por conexões seguras. O
 certificado é emitido pela Let's Encrypt para o endereço IP da instância.
 
 Como o servidor está montado e como mantê-lo: [seção 9](#9-servidor-aws-ec2).
@@ -27,12 +31,12 @@ Como o servidor está montado e como mantê-lo: [seção 9](#9-servidor-aws-ec2)
 |---|---|
 | Executado como serviço pelo Google | O servidor da aplicação não precisa de GPU nem de memória para o modelo: uma instância EC2 pequena basta. |
 | Menor custo da linha Flash | O crédito pré-pago é de só R$ 30; o 2.5 Flash, escolhido antes, foi bloqueado pelo Google para novos usuários. |
-| Linha "Flash": foco em baixa latência | Respostas rápidas, compatíveis com as metas de tempo até o primeiro trecho (TTFT). |
+| Linha "Flash": foco em baixa latência | Respostas rápidas, compatíveis com a meta de menos de 30 segundos por resumo (seção 7 do enunciado). |
 | Escala com vários usuários | O processamento acontece na infraestrutura do Google, não numa CPU compartilhada. |
-| Qualidade superior a modelos pequenos locais | Na avaliação, o Qwen 3 local (0.6B e 1.7B) errou fatos simples; a qualidade das respostas é critério de avaliação. |
-| Multilíngue, incluindo português | Idioma das perguntas e respostas. |
-| Raciocínio ajustável (*thinking budget*) | Desligado por padrão, para o primeiro trecho chegar mais cedo. |
-| SDK oficial em Python (`google-genai`) | Streaming assíncrono, integrado ao FastAPI. |
+| Qualidade superior a modelos pequenos locais | Na avaliação, o Qwen 3 local (0.6B e 1.7B) errou fatos simples; o resumo precisa ser fiel ao documento. |
+| Multilíngue, incluindo português | Idioma dos documentos e dos resumos. |
+| Raciocínio ajustável (*thinking budget*) | Desligado por padrão, para a resposta chegar mais cedo. |
+| SDK oficial em Python (`google-genai`) | Chamadas assíncronas, integradas ao FastAPI. |
 | Citado no enunciado | O enunciado lista o Google Gemini como opção de modelo. |
 
 Justificativas completas e histórico da escolha: `docs/elicitação dos requisitos.md`, seção 9,
@@ -76,6 +80,13 @@ Isso cria um PostgreSQL acessível só pela sua máquina, em `127.0.0.1:5434`, c
 e sobrevivem a reinícios. Para desligar: `docker compose -f infra/docker-compose.yml down`. Para
 desligar **e apagar os dados**: `docker compose -f infra/docker-compose.yml down -v`.
 
+Se o banco foi criado na época do chat, apague as tabelas que ele deixou (uma vez em cada banco):
+
+```powershell
+Get-Content -Raw infra/migracao-remover-chat.sql | docker exec -i chatbot-tca-db-1 psql -U chatbot -d chatbot
+Get-Content -Raw infra/migracao-remover-chat.sql | docker exec -i chatbot-tca-db-1 psql -U chatbot -d chatbot_test
+```
+
 ### 2.2 Criar o ambiente virtual e instalar as dependências
 
 **Windows (PowerShell):**
@@ -113,8 +124,8 @@ O `.env` não é versionado: nunca coloque a chave em outro arquivo, nem a compa
 uvicorn app.main:app --port 8001
 ```
 
-Abra **http://localhost:8001/** para conversar pela interface web ou
-**http://localhost:8001/docs** para acessar o Swagger. Para parar, use `Ctrl+C`.
+Abra **http://localhost:8001/docs** para acessar o Swagger (a página inicial redireciona para ele
+até as telas do RF-006 ficarem prontas). Para parar, use `Ctrl+C`.
 
 O painel público em **http://localhost:8001/monitoramento** mostra CPU, memória, swap e disco,
 com atualização a cada cinco segundos. Os gráficos mantêm apenas as leituras desta página;
@@ -125,46 +136,15 @@ IMDS estiver habilitado. Habilitar essa opção permite que processos locais lei
 ## 3. Usando a API pelo Swagger
 
 1. Abra http://localhost:8001/docs.
-2. Em **`POST /conversa/mensagens`**, clique em *Try it out*, escreva a pergunta e clique em
-   *Execute*:
-   ```json
-   {"pergunta": "Qual a capital da França?"}
-   ```
-3. Em **`GET /conversa`**, clique em *Try it out* e *Execute* para ver o histórico.
+2. Em **`POST /auth/registro`**, clique em *Try it out*, preencha os dados e clique em *Execute*.
+   O cadastro já deixa você logado: o navegador guarda o cookie de login e o envia sozinho nas
+   próximas chamadas.
+3. Em **`POST /arquivos`**, escolha um PDF e informe o `nome`. Copie o `id` da resposta.
+4. Em **`POST /resumos/arquivo`**, envie `{"arquivo_id": "<id copiado>"}` para gerar o resumo.
+   Com dois ou mais PDFs, use **`POST /resumos/integrado`** com `{"arquivo_ids": [...]}`.
+5. Em **`GET /resumos`**, veja os resumos guardados.
 
-Como funciona a sessão:
-
-- Na primeira requisição, a aplicação cria uma conversa e um **cookie de sessão**. O navegador o
-  guarda e o envia sozinho, então não é preciso copiar nenhum ID.
-- **Cada navegador tem uma única conversa.** Todas as abas do mesmo navegador compartilham a
-  conversa. Para simular outro usuário, use outro navegador ou uma janela anônima.
-- A conversa é **apagada após 1 hora sem atividade**. Depois disso, uma nova é criada
-  automaticamente.
-
-A resposta da pergunta chega em partes (SSE), mas o Swagger só a exibe completa, ao final.
-
-Para começar outra conversa, execute **`POST /conversa/nova`** no Swagger. A resposta
-contém um histórico vazio e substitui o cookie de sessão. O histórico anterior permanece
-no banco até a limpeza após uma hora de inatividade, mas não pode mais ser consultado
-com o novo cookie. Uma resposta em andamento é interrompida: o stream anterior recebe
-o evento SSE `interrompido`, quando ainda estiver conectado; a pergunta permanece no
-histórico anterior e a resposta parcial não é salva. O provedor ainda pode contabilizar
-parte da chamada interrompida.
-
-As respostas JSON de `GET /conversa` e `POST /conversa/nova` incluem `id_sessao` e
-`mensagens`. O mesmo UUID aparece no cabeçalho `X-Id-Sessao` e no cookie de sessão;
-quem possuir esse UUID pode acessar a conversa enquanto ela estiver ativa.
-
-Se o banco já existia antes desta funcionalidade, pare a aplicação e execute uma vez a
-migração abaixo em cada banco existente, inclusive o de testes se utilizado:
-
-```powershell
-Get-Content -Raw infra/migracao-geracao-id.sql | docker exec -i chatbot-tca-db-1 psql -U chatbot -d chatbot
-Get-Content -Raw infra/migracao-geracao-id.sql | docker exec -i chatbot-tca-db-1 psql -U chatbot -d chatbot_test
-```
-
-Em outro ambiente PostgreSQL, execute `infra/migracao-geracao-id.sql` com `psql` apontando
-para o banco correspondente. Bancos novos recebem a coluna automaticamente na criação.
+Para simular outro usuário, use outro navegador ou uma janela anônima.
 
 ## 4. Configurando o modelo
 
@@ -190,19 +170,19 @@ por mensagens.
 ### 4.2 Limites de uso
 
 O plano gratuito da API do Gemini tem limites de requisições por minuto e por dia. Em 14/11/2026,
-o limite verificado para o `gemini-2.5-flash` foi de **5 requisições por minuto**. Cada pergunta
-usa uma requisição, e a atualização periódica do resumo da conversa, outra. Ao ultrapassar o
-limite, a API recusa novas chamadas por alguns segundos (erro 429), e a aplicação responde com o
-evento `erro`. Consulte os limites atuais da sua conta no Google AI Studio, principalmente antes
-de demonstrações ou testes com vários usuários.
+o limite verificado para o `gemini-2.5-flash` foi de **5 requisições por minuto**. Cada resumo
+(de um PDF ou integrado) usa uma requisição. Ao ultrapassar o limite, a API recusa novas chamadas
+por alguns segundos (erro 429), e a aplicação responde `502`. Consulte os limites atuais da sua
+conta no Google AI Studio, principalmente antes de demonstrações ou testes com vários usuários.
 
 No projeto da equipe, o faturamento **pré-pago** está ativado (créditos de R$ 30, sem recarga
-automática), o que remove o limite de 5 por minuto. Quando o crédito acabar, a API para de
-responder e a aplicação passa a devolver o evento `erro`, sem cobrança adicional.
+automática), o que remove o limite de 5 por minuto. Os créditos são usados só na geração de
+resumos. Quando acabarem, a API para de responder e a geração de resumos passa a devolver `502`,
+sem cobrança adicional.
 
 ### 4.3 Raciocínio do modelo
 
-O Gemini pode "pensar" antes de responder, o que atrasa o primeiro trecho da resposta.
+O Gemini pode "pensar" antes de responder, o que atrasa a resposta.
 Por padrão a aplicação desliga esse modo (`LLM_ORCAMENTO_RACIOCINIO=0`). Para deixar o modelo
 decidir quanto pensar, use `-1`.
 
@@ -212,7 +192,7 @@ decidir quanto pensar, use `-1`.
 LLM_PROVEDOR=falso
 ```
 
-Não chama nenhum serviço: apenas repete a pergunta. É o que os testes automatizados usam, para
+Não chama nenhum serviço: apenas repete o pedido. É o que os testes automatizados usam, para
 rodar sem chave nem internet.
 
 ## 5. Rodando os testes
@@ -239,7 +219,6 @@ Todas são lidas do `.env` (ou de variáveis de ambiente).
 | `LLM_MODELO` | `gemini-3.1-flash-lite` | Nome do modelo |
 | `LLM_ORCAMENTO_RACIOCINIO` | `0` | Tokens de raciocínio: `0` desliga, `-1` automático |
 | `LLM_TIMEOUT_SEGUNDOS` | `90` | Tempo máximo de espera pelo modelo |
-| `PROMPT_SISTEMA` | assistente em português | Instrução de sistema enviada ao modelo |
 | `RESUMO_MAX_PAGINAS` | `300` | Páginas do PDF lidas para gerar um resumo |
 | `RESUMO_MAX_ARQUIVOS` | `10` | PDFs por resumo integrado |
 | `RESUMO_MAX_CARACTERES` | `400000` | Caracteres do texto extraído enviados ao modelo (por resumo, somando todos os PDFs) |
@@ -251,33 +230,14 @@ Todas são lidas do `.env` (ou de variáveis de ambiente).
 
 | Endpoint | Descrição |
 |---|---|
-| `GET /conversa` | Histórico da conversa. Cria a conversa se ainda não existir. |
-| `POST /conversa/mensagens` | Envia `{"pergunta": "..."}`. A resposta chega por SSE. |
-| `POST /conversa/nova` | Começa outra conversa (troca o cookie) e interrompe a resposta em andamento. |
 | `GET /saude` | Verifica se a aplicação está no ar. |
 | `GET /api/metricas` | Última amostra pública de CPU, memória, swap e disco da máquina. |
 | `GET /api/instancia` | Nome e tipo da EC2, sistema operacional, arquitetura e início da máquina. |
 
-`POST /conversa/mensagens` responde com `text/event-stream`, com os eventos:
-
-| Evento | Conteúdo | Quando |
-|---|---|---|
-| `trecho` | `{"texto": "..."}` | A cada parte da resposta |
-| `fim` | `{"mensagem_id": 123}` | Ao concluir |
-| `erro` | `{"detail": "..."}` | Se o modelo falhar |
-| `interrompido` | `{}` | Se `POST /conversa/nova` for chamado durante a resposta |
-
-Respostas de erro:
-
-| Código | Motivo |
-|---|---|
-| `409` | Ainda há uma resposta em geração nesta conversa. Aguarde e envie de novo. |
-| `422` | Pergunta vazia ou com mais de 4000 caracteres. |
-
 ### Autenticação e perfil (RF-001)
 
 A sessão de login fica no cookie `sessao_usuario` (`HttpOnly`, `Secure`, `SameSite=Lax`, válido
-por 7 dias), separado do cookie da conversa. O servidor guarda só o hash SHA-256 do token, e as
+por 7 dias). O servidor guarda só o hash SHA-256 do token, e as
 senhas são guardadas com Argon2id
 (parâmetros da OWASP: 19 MiB por hash, no máximo 2 hashes ao mesmo tempo, configurável por
 `HASH_SENHA_SIMULTANEOS`). Um novo login no mesmo navegador revoga a sessão anterior. Erros de
@@ -403,12 +363,13 @@ Respostas de erro da geração:
 O `curl` precisa guardar o cookie entre as chamadas:
 
 ```bash
+curl -c cookies.txt -X POST https://13.58.162.232/auth/login \
+  -H "Content-Type: application/json" -d '{"login": "<username>", "senha": "<senha>"}'
+
 curl -b cookies.txt --data-binary @relatorio.pdf -H "Content-Type: application/pdf"   "https://13.58.162.232/arquivos?nome=relatorio.pdf"
 
-curl -c cookies.txt -b cookies.txt -N -X POST https://13.58.162.232/conversa/mensagens \
-  -H "Content-Type: application/json" -d '{"pergunta": "Olá!"}'
-
-curl -c cookies.txt -b cookies.txt https://13.58.162.232/conversa
+curl -b cookies.txt -X POST https://13.58.162.232/resumos/arquivo \
+  -H "Content-Type: application/json" -d '{"arquivo_id": "<id do PDF>"}'
 ```
 
 ## 8. Problemas comuns
@@ -419,9 +380,9 @@ curl -c cookies.txt -b cookies.txt https://13.58.162.232/conversa
 | `port is already allocated` ao subir o banco | Outro programa usa a porta 5434. Troque a porta em `infra/docker-compose.yml` e em `DATABASE_URL`. |
 | `address already in use` ao iniciar a aplicação | Outro programa usa a porta 8001. Use outra: `uvicorn app.main:app --port 8002`. |
 | PowerShell não deixa ativar o `.venv` | Rode uma vez: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`. |
-| Com `curl` local, cada chamada cria uma conversa nova | O `curl` não guarda cookie `Secure` vindo de `http://`. Para testes locais com `curl`, use `COOKIE_SECURE=false` no `.env`. O navegador e o Swagger não têm esse problema. |
+| Com `curl` local, o login não vale para as chamadas seguintes (`401`) | O `curl` não guarda cookie `Secure` vindo de `http://`. Para testes locais com `curl`, use `COOKIE_SECURE=false` no `.env`. O navegador e o Swagger não têm esse problema. |
 | A aplicação não inicia: `GEMINI_API_KEY não configurada` | Preencha a chave no `.env` (seção 4.1). |
-| Toda pergunta recebe o evento `erro` | Chave inválida, sem internet ou limite de uso atingido (seção 4.2). O terminal da aplicação mostra o erro detalhado. |
+| Todo resumo responde `502` | Chave inválida, sem internet, limite de uso atingido ou créditos esgotados (seção 4.2). O terminal da aplicação mostra o erro detalhado. |
 
 ## 9. Servidor (AWS EC2)
 
@@ -579,5 +540,5 @@ sudo journalctl -u chatbot -f                  # em tempo real
 
 Para mudar uma configuração (seção 6), edite o `.env` e rode `sudo systemctl restart chatbot`.
 
-> Use sempre o PostgreSQL. O primeiro deploy usou SQLite, e todo envio de pergunta falhava com
-> HTTP 500: no SQLite, a chave `BIGINT` da tabela `mensagens` não é gerada automaticamente.
+> Use sempre o PostgreSQL. O primeiro deploy usou SQLite e falhava com HTTP 500, porque o SQLite
+> não gera chaves `BIGINT` automaticamente; a aplicação também usa o tipo UUID do PostgreSQL.
