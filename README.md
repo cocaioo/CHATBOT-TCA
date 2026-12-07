@@ -175,10 +175,12 @@ o limite verificado para o `gemini-2.5-flash` foi de **5 requisições por minut
 por alguns segundos (erro 429). Consulte os limites atuais da sua conta no Google AI Studio,
 principalmente antes de demonstrações ou testes com vários usuários.
 
-Falhas temporárias do Gemini (429, 500, 503 e parecidas) são repetidas automaticamente: até 3
+Falhas temporárias do Gemini (408, 500, 502, 503 e 504) são repetidas automaticamente: até 3
 tentativas por resumo (`LLM_TENTATIVAS`), com espera de 1 a 3 segundos entre elas. Isso é comum
 no 503 "This model is currently experiencing high demand": na medição de 07/12/2026, ele apareceu
-em 3 de 8 chamadas. Se todas as tentativas falharem, a aplicação responde `502`.
+em 3 de 8 chamadas. Se todas as tentativas falharem, a aplicação responde `502`. O 429 (limite
+de requisições esgotado) não é repetido: o limite não se renova nesses poucos segundos, e a
+aplicação responde `502` na hora.
 
 No projeto da equipe, o faturamento **pré-pago** está ativado (créditos de R$ 30, sem recarga
 automática), o que remove o limite de 5 por minuto. Os créditos são usados só na geração de
@@ -252,18 +254,26 @@ login respondem `401`.
 
 | Endpoint | Descrição |
 |---|---|
-| `POST /auth/registro` | Cadastra e já entra logado. Recebe um formulário (`multipart/form-data`). Obrigatórios: `nome_completo`, `username`, `email`, `senha` (mín. 8). Opcionais: `descricao` e `imagem` (PNG, JPEG ou WebP, até 2 MB). `409` se username ou email já existir; `413` ou `415` se a imagem for grande demais ou de outro formato, e nesse caso a conta não é criada. |
+| `POST /auth/registro` | Cadastra e já entra logado. Recebe um formulário (`multipart/form-data`). Obrigatórios: `nome_completo`, `username`, `email`, `senha` (mín. 8). Opcionais: `descricao` e `imagem` (PNG, JPEG ou WebP, até 2 MB). `409` se username ou email já existir; `413` ou `415` se a imagem for grande demais ou de outro formato, `507` se o disco do servidor ficaria abaixo da reserva, e nesses casos a conta não é criada. `403` se o formulário vier de outro site (veja abaixo). |
 | `POST /auth/login` | `{"login": "<username ou email>", "senha": "..."}`. `401` com mensagem única para usuário inexistente ou senha errada. |
 | `POST /auth/logout` | Encerra a sessão no servidor e apaga o cookie. |
 | `GET /auth/eu` | Dados do usuário logado (nunca inclui a senha). |
 | `PATCH /usuarios/eu` | Edita `nome_completo`, `username`, `email` ou `descricao`; só os campos enviados mudam. |
 | `PUT /usuarios/eu/senha` | `{"senha_atual", "senha_nova"}`. Encerra as sessões dos outros dispositivos. |
-| `PUT /usuarios/eu/imagem` | Envia a imagem de perfil (campo `arquivo`, PNG, JPEG ou WebP, até 2 MB). |
+| `PUT /usuarios/eu/imagem` | Envia a imagem de perfil (campo `arquivo`, PNG, JPEG ou WebP, até 2 MB). `507` se o disco ficaria abaixo da reserva. |
 | `GET /usuarios/eu/imagem` | Baixa a imagem de perfil. `404` se não houver. |
 | `DELETE /usuarios/eu/imagem` | Remove a imagem de perfil. |
 
 As imagens ficam em `dados/imagens_perfil/` (configurável por `DIRETORIO_DADOS`), com nome gerado
-pelo servidor e tipo conferido pelo conteúdo do arquivo.
+pelo servidor e tipo conferido pelo conteúdo do arquivo. Cada envio grava um arquivo novo, e a
+imagem anterior só é apagada depois que o banco confirma a troca: se algo falhar no meio, a
+imagem anterior continua valendo e nenhum arquivo fica esquecido no disco.
+
+O cadastro recusa (`403`) formulários enviados por outro site, conferindo o cabeçalho
+`Sec-Fetch-Site` que os navegadores enviam. Sem isso, qualquer página poderia cadastrar uma conta
+escolhida por ela e deixar o visitante logado nessa conta, recebendo os PDFs que ele enviasse
+depois (CSRF de login). O Swagger e telas servidas pela própria aplicação não são afetados, e o
+`curl` não envia o cabeçalho.
 
 ### Arquivos PDF (RF-002 e RF-003)
 
@@ -456,6 +466,11 @@ sudo systemctl restart chatbot
 Tabelas novas são criadas na inicialização, mas colunas novas em tabelas existentes não: se a
 versão trouxer um `infra/migracao-*.sql`, rode-o antes de reiniciar, com
 `sudo -u postgres psql -d chatbot -f infra/migracao-<nome>.sql`.
+
+Se a versão mudou os blocos da seção [Limites no nginx](#limites-no-nginx), atualize-os também
+na instância e aplique com `sudo nginx -t && sudo systemctl reload nginx`. Sem isso, rotas novas
+ou com limite maior recebem o `413` ou `429` do próprio nginx (em HTML, não no JSON da aplicação).
+Exemplo: o cadastro com imagem de perfil precisa do bloco `location = /auth/registro`.
 
 ### Limites no nginx
 

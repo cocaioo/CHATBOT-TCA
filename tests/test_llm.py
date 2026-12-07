@@ -3,7 +3,7 @@
 import pytest
 
 from app.config import config
-from app.llm import LLMFalso, LLMGemini, criar_llm, para_gemini
+from app.llm import LLMFalso, LLMGemini, criar_llm, opcoes_http, para_gemini
 
 
 def test_conversao_separa_sistema_e_traduz_papeis():
@@ -41,10 +41,11 @@ def test_configuracao_desliga_raciocinio(monkeypatch):
     assert cfg.thinking_config.thinking_budget == 0
 
 
-def test_repete_falhas_temporarias_do_gemini(monkeypatch):
-    monkeypatch.setattr(config, "gemini_api_key", "chave-de-teste")
-    opcoes = LLMGemini().cliente._api_client._http_options.retry_options
-    assert opcoes.attempts == config.llm_tentativas == 3
+def test_repete_so_falhas_temporarias_do_gemini(monkeypatch):
+    monkeypatch.setattr(config, "llm_tentativas", 4)  # independe do LLM_TENTATIVAS do .env
+    repeticao = opcoes_http().retry_options
+    assert repeticao.attempts == 4
+    assert 503 in repeticao.http_status_codes and 429 not in repeticao.http_status_codes
 
 
 def test_criar_llm(monkeypatch):

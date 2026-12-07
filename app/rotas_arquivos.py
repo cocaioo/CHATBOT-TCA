@@ -106,7 +106,7 @@ async def _bytes_usados(db: AsyncSession, usuario_id: uuid.UUID) -> int:
     )
 
 
-def _conferir_espaco_livre(tamanho_previsto: int) -> None:
+def conferir_espaco_livre(tamanho_previsto: int) -> None:
     """Recusa o envio se ele deixaria o disco abaixo da reserva. A reserva também absorve
     envios simultâneos, que conferem o espaço antes de começar a gravar."""
     livre = shutil.disk_usage(config.diretorio_dados).free
@@ -128,7 +128,7 @@ async def _receber_pdf(request: Request, destino: anyio.Path, disponivel_na_cota
             raise _erro_tamanho()  # recusa sem ler nada
         if int(declarado) > disponivel_na_cota:
             raise _erro_cota()
-    _conferir_espaco_livre(int(declarado) if declarado.isdigit() else config.pdf_max_bytes)
+    conferir_espaco_livre(int(declarado) if declarado.isdigit() else config.pdf_max_bytes)
 
     parcial = destino.with_suffix(".parcial")
     total = 0

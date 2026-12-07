@@ -35,8 +35,9 @@ class Config(BaseSettings):
     resumo_max_paginas: int = 300
     # Resumo integrado (RF-005): PDFs por seleção; os limites abaixo valem para a seleção inteira
     resumo_max_arquivos: int = Field(10, ge=2)
-    # Medido com o Gemini 3.1 Flash-Lite: até 200 mil, de 6 a 12 s; com 400 mil, de 24 a 41 s,
-    # acima da meta de menos de 30 s por resumo (seção 7 do enunciado)
+    # Medido com o Gemini 3.1 Flash-Lite: até 200 mil, de 5 a 12 s na maioria das vezes (casos
+    # isolados de 15,7 e 19,5 s); com 400 mil, de 24 a 47 s, acima da meta de menos de 30 s por
+    # resumo (seção 7 do enunciado). Detalhes no README, seção 7, "Tempo de resposta".
     resumo_max_caracteres: int = 200_000
     # Tempo máximo de extração, conferido entre as páginas; o que já foi lido é resumido
     resumo_extracao_max_segundos: float = 30

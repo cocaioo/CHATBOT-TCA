@@ -19,6 +19,7 @@ from .auth import (
 from .config import config
 from .db import obter_db
 from .models import Usuario
+from .rotas_arquivos import conferir_espaco_livre
 
 router_auth = APIRouter(prefix="/auth", tags=["Autenticação"])
 router_usuarios = APIRouter(prefix="/usuarios", tags=["Perfil"])
@@ -102,6 +103,20 @@ async def _conferir_disponibilidade(
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=mensagem)
 
 
+def _recusar_outro_site(request: Request) -> None:
+    """Recusa o cadastro enviado por outro site (CSRF de login). Como o cadastro é um
+    formulário, qualquer página consegue enviá-lo sem passar pelo CORS, e o cookie da resposta
+    logaria o visitante numa conta criada por quem montou a página: os PDFs que ele enviasse
+    depois iriam para essa conta. Os navegadores (desde 2023 em todos os principais) informam
+    em Sec-Fetch-Site de onde veio a requisição; sem o cabeçalho (curl, scripts, navegadores
+    antigos), ela é aceita."""
+    if request.headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cadastro recusado: o formulário foi enviado por outro site.",
+        )
+
+
 async def _salvar(db: AsyncSession) -> None:
     """Commit que trata a corrida entre dois cadastros simultâneos com os mesmos dados."""
     try:
@@ -119,10 +134,13 @@ async def _salvar(db: AsyncSession) -> None:
 @router_auth.post(
     "/registro", status_code=status.HTTP_201_CREATED, response_model=UsuarioSaida,
     summary="Cadastrar um usuário (já entra logado)",
+    dependencies=[Depends(_recusar_outro_site)],
     responses={
+        403: {"description": "Formulário enviado por outro site"},
         409: {"description": "Username ou email já cadastrado"},
         413: {"description": "Imagem maior que o limite"},
         415: {"description": "Formato de imagem não suportado (use PNG, JPEG ou WebP)"},
+        507: {"description": "Servidor sem espaço em disco para a imagem"},
     },
 )
 async def registrar(
@@ -157,8 +175,7 @@ async def registrar(
         await _salvar(db)
     except BaseException:
         if usuario.imagem_perfil:  # a conta não foi criada: a imagem não pode ficar no disco
-            with anyio.CancelScope(shield=True):
-                await (_diretorio_imagens() / usuario.imagem_perfil).unlink(missing_ok=True)
+            await _apagar_imagem(usuario.imagem_perfil)
         raise
     await db.refresh(usuario)  # carrega criado_em, gerado pelo banco
     await iniciar_sessao(db, request, response, usuario.id)
@@ -272,13 +289,46 @@ async def _ler_imagem(arquivo: UploadFile) -> tuple[bytes, str]:
     return dados, formato
 
 
+async def _apagar_imagem(nome: str) -> None:
+    # Protegido do cancelamento: um arquivo que nenhuma conta aponta nunca mais seria apagado.
+    with anyio.CancelScope(shield=True):
+        await (_diretorio_imagens() / nome).unlink(missing_ok=True)
+
+
 async def _gravar_imagem(usuario_id: uuid.UUID, dados: bytes, formato: str) -> str:
+    """Grava a imagem e devolve o nome do arquivo. Cada envio ganha um nome novo, para nunca
+    sobrescrever a imagem atual antes de o banco confirmar a troca. Se a gravação falhar no
+    meio (disco cheio, cancelamento), o arquivo parcial é apagado."""
     diretorio = _diretorio_imagens()
     await diretorio.mkdir(parents=True, exist_ok=True)
+    conferir_espaco_livre(len(dados))
     # Nome gerado pelo servidor: o nome enviado pelo cliente nunca vira caminho no disco.
-    nome = f"{usuario_id}.{formato}"
-    await (diretorio / nome).write_bytes(dados)
+    nome = f"{usuario_id}-{uuid.uuid4().hex[:12]}.{formato}"
+    try:
+        await (diretorio / nome).write_bytes(dados)
+    except BaseException:
+        await _apagar_imagem(nome)
+        raise
     return nome
+
+
+async def _trocar_imagem(db: AsyncSession, usuario: Usuario, nome: str | None) -> None:
+    """Grava a nova imagem (ou nenhuma) no banco e só então apaga a anterior do disco.
+    Se o commit falhar, quem é apagada é a nova, e a anterior continua valendo. A linha do
+    usuário fica travada até o commit: em duas trocas simultâneas, a segunda espera e enxerga
+    a imagem gravada pela primeira, que assim também é apagada em vez de ficar esquecida."""
+    try:
+        anterior = await db.scalar(
+            select(Usuario.imagem_perfil).where(Usuario.id == usuario.id).with_for_update()
+        )
+        usuario.imagem_perfil = nome
+        await db.commit()
+    except BaseException:
+        if nome:
+            await _apagar_imagem(nome)
+        raise
+    if anterior:
+        await _apagar_imagem(anterior)
 
 
 @router_usuarios.put(
@@ -286,6 +336,7 @@ async def _gravar_imagem(usuario_id: uuid.UUID, dados: bytes, formato: str) -> s
     responses={
         413: {"description": "Imagem maior que o limite"},
         415: {"description": "Formato não suportado (use PNG, JPEG ou WebP)"},
+        507: {"description": "Servidor sem espaço em disco"},
     },
 )
 async def enviar_imagem(
@@ -293,11 +344,7 @@ async def enviar_imagem(
     usuario: Usuario = Depends(obter_usuario_atual),
     db: AsyncSession = Depends(obter_db),
 ):
-    nome = await _gravar_imagem(usuario.id, *await _ler_imagem(arquivo))
-    anterior, usuario.imagem_perfil = usuario.imagem_perfil, nome
-    await db.commit()
-    if anterior and anterior != nome:
-        await (_diretorio_imagens() / anterior).unlink(missing_ok=True)
+    await _trocar_imagem(db, usuario, await _gravar_imagem(usuario.id, *await _ler_imagem(arquivo)))
     return _saida(usuario)
 
 
@@ -321,7 +368,4 @@ async def obter_imagem(usuario: Usuario = Depends(obter_usuario_atual)):
 async def remover_imagem(
     usuario: Usuario = Depends(obter_usuario_atual), db: AsyncSession = Depends(obter_db)
 ):
-    anterior, usuario.imagem_perfil = usuario.imagem_perfil, None
-    await db.commit()
-    if anterior:
-        await (_diretorio_imagens() / anterior).unlink(missing_ok=True)
+    await _trocar_imagem(db, usuario, None)
