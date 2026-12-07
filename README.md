@@ -285,6 +285,21 @@ PDFs). No caminho, duas lições:
   porque todos os números estão no documento. Resumos de documentos importantes precisam ser lidos
   conferindo com o original.
 
+Documentos longos (acórdãos fictícios com fatos plantados no início, no meio e no fim, 3
+execuções):
+
+- **40 páginas (149 mil caracteres):** 3 de 3 aprovados, 89% dos fatos-chave. Os que faltam são,
+  em geral, do meio do documento.
+- **88 páginas (331 mil caracteres, acima do limite de 200 mil):** o fim, onde está o resultado do
+  julgamento, não chega ao modelo. **0 de 3 aprovados:** em duas execuções o resumo não avisou que
+  era parcial, e em uma avisou mas mesmo assim afirmou "negou provimento", resultado que o modelo
+  nunca recebeu (o real é provimento parcial). É um risco real de alucinação com documentos acima
+  do limite.
+
+Cada rodada também grava `validacao/qualidade/` (ou o caminho em `QUALIDADE_PASTA`, fora do git):
+uma pasta por caso com os PDFs enviados, o `gabarito.md` e o resumo de cada execução, para a
+validação humana.
+
 Para repetir a comparação com outro modelo, sem mudar o `.env`:
 `LLM_MODELO=gemini-3.5-flash LLM_ORCAMENTO_RACIOCINIO=1024 pytest -m qualidade` (6 chamadas).
 

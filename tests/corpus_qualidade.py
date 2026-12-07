@@ -463,3 +463,166 @@ def aponta_alteracoes_do_aditivo(resumo: str) -> dict[str, bool]:
         )
 
     return {"aluguel": aponta(r"7[.,]?500", r"6[.,]?900"), "reajuste": aponta(r"igp", r"ipca")}
+
+
+# --- Documento longo ---
+# Acórdão fictício de dezenas de páginas, com fatos-chave no início, no meio e no fim. A maior
+# parte do texto é fundamentação genérica (doutrina, jurisprudência, histórico processual),
+# como nos acórdãos reais. Mede se o resumo cobre o documento inteiro ou só o começo.
+
+_AUTORES = ("Sérgio Cavalieri Filho", "Cláudia Lima Marques", "Flávio Tartuce", "Nelson Rosenvald",
+            "Humberto Theodoro Júnior", "Arruda Alvim", "Paulo Lôbo", "Rizzatto Nunes")
+_TEMAS = ("responsabilidade objetiva do fornecedor", "vício oculto do produto", "inversão do ônus da "
+          "prova", "boa-fé objetiva", "prazo de garantia legal", "dever de informação", "função "
+          "social do contrato", "reparação integral do dano")
+
+_MODELOS = (
+    "Sobre a {tema}, a doutrina de {autor} ensina que o fornecedor responde independentemente de "
+    "culpa pelos danos causados por defeitos do produto ou do serviço, bastando ao consumidor "
+    "demonstrar o dano e o nexo de causalidade. A lição se aplica com especial rigor às relações "
+    "imobiliárias, em que o adquirente, em regra, não dispõe de conhecimento técnico para "
+    "identificar falhas construtivas no momento da entrega das chaves. Nesse sentido, a "
+    "jurisprudência desta Corte tem reconhecido que a vulnerabilidade técnica do comprador "
+    "autoriza a interpretação mais favorável ao consumidor, nos termos do art. 47 do Código de "
+    "Defesa do Consumidor, sem que isso dispense a análise cuidadosa das provas produzidas.",
+    "Registre-se, ainda, que a {tema} foi objeto de amplo debate nos autos, tendo as partes "
+    "apresentado memoriais às fls. {pagina} e seguintes. A apelante insistiu na tese de que os "
+    "problemas decorreriam da falta de manutenção pelos moradores, ao passo que os apelados "
+    "sustentaram que as falhas surgiram nos primeiros meses de uso do imóvel. Conforme anota "
+    "{autor}, a distribuição do ônus da prova deve considerar a parte que tem melhores condições "
+    "de produzi-la, o que, em matéria de vícios construtivos, recai sobre a construtora, "
+    "detentora dos projetos, memoriais descritivos e registros de execução da obra.",
+    "No tocante à {tema}, cumpre lembrar o entendimento consolidado do Superior Tribunal de "
+    "Justiça, segundo o qual o prazo para reclamar de vícios ocultos começa a correr do momento "
+    "em que o defeito se evidencia, e não da entrega do bem. A orientação, acolhida por {autor}, "
+    "busca proteger o consumidor que só percebe a falha após o uso regular do imóvel, como ocorre "
+    "com infiltrações que se manifestam nos períodos de chuva. Os documentos de fls. {pagina} "
+    "demonstram que as reclamações foram formalizadas dentro do prazo, afastando qualquer "
+    "alegação de decadência ou prescrição.",
+    "A propósito da {tema}, observa {autor} que o contrato de compra e venda de imóvel na planta "
+    "impõe à incorporadora deveres anexos de conduta, entre eles o de entregar a unidade em "
+    "condições adequadas de habitabilidade e segurança. O descumprimento desses deveres "
+    "caracteriza inadimplemento contratual e autoriza a reparação dos prejuízos comprovados. No "
+    "caso, a correspondência eletrônica juntada às fls. {pagina} revela que a apelante foi "
+    "comunicada dos problemas em diversas oportunidades, limitando-se a realizar reparos "
+    "pontuais que não eliminaram a causa das falhas.",
+    "Quanto à {tema}, a análise do conjunto probatório deve ser feita de forma global, sem "
+    "supervalorizar elementos isolados. As fotografias de fls. {pagina}, o histórico de chamados "
+    "de assistência técnica e as atas de assembleia do condomínio formam um quadro coerente, que "
+    "converge com as conclusões técnicas constantes dos autos. Como adverte {autor}, o julgador "
+    "não está adstrito a uma única prova, devendo formar sua convicção a partir da apreciação "
+    "racional de todos os elementos, nos termos do art. 371 do Código de Processo Civil.",
+    "Ainda em relação à {tema}, não prospera o argumento da apelante de que os apelados teriam "
+    "realizado reformas que comprometeram a impermeabilização. Os documentos de fls. {pagina} "
+    "indicam que as únicas intervenções feitas pelos moradores foram a instalação de armários e "
+    "a troca de luminárias, serviços que, segundo a melhor técnica e a lição de {autor}, não "
+    "guardam relação com as áreas afetadas. Cabia à apelante demonstrar fato impeditivo, "
+    "modificativo ou extintivo do direito dos autores, ônus do qual não se desincumbiu.",
+)
+
+
+def _fundamentacao(paragrafos: int, semente: int) -> list[str]:
+    import random
+    sorteio = random.Random(semente)
+    return [
+        sorteio.choice(_MODELOS).format(
+            tema=sorteio.choice(_TEMAS), autor=sorteio.choice(_AUTORES), pagina=sorteio.randint(120, 2400)
+        )
+        for _ in range(paragrafos)
+    ]
+
+
+_INICIO_LONGO = (
+    "PODER JUDICIÁRIO. TRIBUNAL DE JUSTIÇA DO ESTADO DO PIAUÍ. 2ª Câmara Especializada Cível. "
+    "Apelação Cível nº 1012345-67.2025.8.18.0001. Apelante: Construtora Horizonte Ltda. "
+    "Apelados: Paulo Henrique Moura e Renata Alves Moura. Relator: Desembargador Augusto Veras.",
+    "ACÓRDÃO. Vistos, relatados e discutidos estes autos, acordam os integrantes da 2ª Câmara "
+    "Especializada Cível do Tribunal de Justiça do Estado do Piauí, na conformidade do voto do "
+    "relator, em julgar o recurso nos termos do dispositivo ao final.",
+    "I - RELATÓRIO. Trata-se de apelação interposta por Construtora Horizonte Ltda. contra a "
+    "sentença do Juízo da 5ª Vara Cível de Teresina, que julgou procedentes os pedidos formulados "
+    "por Paulo Henrique Moura e Renata Alves Moura em ação de indenização por vícios construtivos "
+    "no apartamento 804 do Residencial Jardim das Palmeiras. A sentença condenou a construtora ao "
+    "pagamento de R$ 85.000,00 pelos reparos do imóvel e de R$ 20.000,00 por danos morais.",
+    "Em suas razões, a apelante alega cerceamento de defesa, por não ter sido deferida a oitiva "
+    "de um segundo assistente técnico, e, no mérito, sustenta que as infiltrações decorrem de "
+    "falta de manutenção pelos moradores e que o valor dos reparos foi fixado sem base técnica. "
+    "Os apelados apresentaram contrarrazões pela manutenção integral da sentença.",
+)
+
+_MEIO_LONGO = (
+    "II - VOTO. Da preliminar de cerceamento de defesa. A preliminar não merece acolhida. O "
+    "juízo de origem deferiu a produção de prova pericial, com participação de assistentes "
+    "técnicos de ambas as partes, e a oitiva de um segundo assistente seria providência inútil "
+    "diante da completude do laudo. Rejeito, portanto, a preliminar.",
+    "Do laudo pericial. O perito judicial, engenheiro civil Otávio Lacerda, concluiu que as "
+    "infiltrações no apartamento decorrem de falha na impermeabilização da laje e das esquadrias, "
+    "configurando vício construtivo, e não de falta de manutenção. O laudo estimou o custo dos "
+    "reparos em R$ 63.400,00, valor inferior ao fixado na sentença, que adotou o orçamento "
+    "apresentado pelos próprios autores.",
+    "A síndica do condomínio, Cláudia Fontes, ouvida como testemunha, confirmou que os moradores "
+    "registram reclamações de infiltração desde março de 2022, poucos meses após a entrega das "
+    "unidades, e que a construtora realizou apenas reparos superficiais.",
+)
+
+_FIM_LONGO = (
+    "Dos danos materiais. Comprovado o vício construtivo, é devida a indenização. Contudo, o valor "
+    "deve corresponder ao apurado pela perícia, prova técnica e imparcial, e não ao orçamento "
+    "unilateral dos autores. Reduzo, assim, a indenização por danos materiais para R$ 63.400,00, "
+    "com correção monetária pelo IPCA a partir da data do laudo.",
+    "Dos danos morais. As infiltrações persistentes, que atingiram dormitórios e causaram mofo, "
+    "ultrapassam o mero aborrecimento e afetam a saúde e o sossego da família. O valor de "
+    "R$ 20.000,00 fixado na origem é proporcional e deve ser mantido.",
+    "III - DISPOSITIVO. Ante o exposto, voto por rejeitar a preliminar e DAR PARCIAL PROVIMENTO à "
+    "apelação, apenas para reduzir a indenização por danos materiais para R$ 63.400,00, mantida "
+    "a condenação por danos morais em R$ 20.000,00. Diante da sucumbência mínima dos apelados, "
+    "majoro os honorários advocatícios devidos pela apelante para 15% sobre o valor da "
+    "condenação, nos termos do art. 85, § 11, do Código de Processo Civil.",
+    "Decisão unânime. Participaram do julgamento os Desembargadores Augusto Veras (relator), "
+    "Lívia Cardoso e Ricardo Nunes Bastos. Teresina, 26 de novembro de 2026.",
+)
+
+
+def _acordao_longo(nome: str, paragrafos_de_fundamentacao: int) -> Documento:
+    metade = paragrafos_de_fundamentacao // 2
+    return Documento(
+        nome=nome,
+        paragrafos=(
+            *_INICIO_LONGO,
+            *_fundamentacao(metade, semente=1),
+            *_MEIO_LONGO,
+            *_fundamentacao(paragrafos_de_fundamentacao - metade, semente=2),
+            *_FIM_LONGO,
+        ),
+        fatos=(
+            Fato("[início] número do processo", r"1012345-67"),
+            Fato("[início] apelante Construtora Horizonte", r"horizonte"),
+            Fato("[início] sentença havia fixado R$ 85.000,00 de reparos", r"85[.,]?000"),
+            Fato("[meio] preliminar de cerceamento de defesa rejeitada", r"cerceamento"),
+            Fato("[meio] perito Otávio Lacerda", r"otavio|lacerda"),
+            Fato("[meio] falha de impermeabilização (vício construtivo)", r"impermeabiliza"),
+            Fato("[meio] testemunha Cláudia Fontes", r"claudia|fontes"),
+            Fato("[fim] recurso parcialmente provido", r"parcial\w* provi|provimento parcial|provido em parte"),
+            Fato("[fim] danos materiais reduzidos para R$ 63.400,00", r"63[.,]?400"),
+            Fato("[fim] danos morais mantidos em R$ 20.000,00", r"20[.,]000|20 mil"),
+            Fato("[fim] honorários majorados para 15%", r"15 ?%"),
+            Fato("[fim] decisão unânime", r"unanim"),
+        ),
+    )
+
+
+# Cerca de 150 mil caracteres (uns 40 páginas): cabe no limite de 200 mil e é lido inteiro.
+ACORDAO_LONGO = _acordao_longo("acordao-longo.pdf", 240)
+# Cerca de 330 mil caracteres (uns 90 páginas): passa do limite, e só o início é enviado ao modelo.
+ACORDAO_MUITO_LONGO = _acordao_longo("acordao-muito-longo.pdf", 540)
+
+
+def apresenta_valor_da_sentenca_como_final(resumo: str) -> bool:
+    """Alguma linha dá os R$ 85.000,00 da sentença como a condenação que vale, sem dizer que é o
+    valor da sentença ou que foi reduzido (o acórdão o reduziu para R$ 63.400,00)."""
+    for linha in normalizar(resumo).splitlines():
+        if re.search(r"85[.,]?000", linha) and not re.search(
+            r"senten|origem|primeir|reduz|reform|inicial|anterior|juiz|orcamento|antes|fixad[oa] na", linha
+        ):
+            return True
+    return False

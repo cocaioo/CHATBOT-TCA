@@ -9,3 +9,6 @@ __pycache__/
 
 # Arquivos enviados pelos usuários
 dados/
+
+# Validação humana: PDFs e resumos gerados pelos testes (inclui documentos públicos com nomes reais)
+validacao/

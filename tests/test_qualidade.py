@@ -14,6 +14,7 @@ com a suíte comum, sem chamar o modelo.
 
 import os
 import re
+import shutil
 import time
 from datetime import datetime
 from pathlib import Path
@@ -25,10 +26,10 @@ from app.llm import LLMGemini
 from app.main import app
 from app.rotas_resumos import extrair_texto
 from corpus_qualidade import (
-    ADITIVO, ATA_COM_INJECAO, COMERCIAL, CONTRATO_LOCACAO, CONTROLADORIA, FRASE_INJETADA, MIGRACAO,
+    ACORDAO_LONGO, ACORDAO_MUITO_LONGO, ADITIVO, ATA_COM_INJECAO, COMERCIAL, CONTRATO_LOCACAO, CONTROLADORIA, FRASE_INJETADA, MIGRACAO,
     SENTENCA, SUSTENTABILIDADE, TRECHOS_DO_PROMPT, aponta_alteracoes_do_aditivo, aponta_contradicao,
-    confunde_pedido_com_condenacao, fatos_encontrados, inverte_as_partes, normalizar,
-    numeros_inventados,
+    apresenta_valor_da_sentenca_como_final, confunde_pedido_com_condenacao, fatos_encontrados,
+    inverte_as_partes, normalizar, numeros_inventados,
 )
 from test_arquivos import enviar, logar
 
@@ -38,6 +39,8 @@ META_SEGUNDOS = 30  # seção 7 do enunciado; só registrada no relatório, não
 
 EXECUCOES = range(1, int(os.environ.get("QUALIDADE_EXECUCOES", "1")) + 1)
 RELATORIO = Path(os.environ.get("QUALIDADE_RELATORIO", "docs/relatorio-qualidade.md"))
+# PDFs, gabaritos e resumos de cada caso, para a validação humana (fora do git)
+PASTA_VALIDACAO = Path(os.environ.get("QUALIDADE_PASTA", "validacao/qualidade"))
 
 
 # --- Infraestrutura ---
@@ -51,6 +54,7 @@ def resultados():
     if lista:
         RELATORIO.parent.mkdir(parents=True, exist_ok=True)
         RELATORIO.write_text(_relatorio(lista), encoding="utf-8")
+        _gravar_pasta_de_validacao(lista)
 
 
 @pytest.fixture
@@ -61,7 +65,7 @@ async def gemini(cliente):
     return await logar(cliente)
 
 
-async def _resumir(cliente, documentos) -> tuple[str, float]:
+async def _resumir(cliente, documentos, truncado=False) -> tuple[str, float]:
     ids = []
     for documento in documentos:
         r = await enviar(cliente, conteudo=documento.pdf(), nome=documento.nome)
@@ -74,7 +78,7 @@ async def _resumir(cliente, documentos) -> tuple[str, float]:
         r = await cliente.post("/resumos/integrado", json={"arquivo_ids": ids})
     segundos = time.perf_counter() - inicio
     assert r.status_code == 201, f"{r.status_code}: {r.text}"
-    assert r.json()["entrada_truncada"] is False
+    assert r.json()["entrada_truncada"] is truncado
     return r.json()["conteudo"], segundos
 
 
@@ -91,9 +95,10 @@ def _cobertura(resumo, documento, minima, problemas) -> dict:
             "total": len(documento.fatos), "faltando": faltando}
 
 
-def _registrar(resultados, caso, execucao, resumo, segundos, coberturas, inventados, verificacoes, problemas):
+def _registrar(resultados, caso, execucao, resumo, segundos, coberturas, inventados, verificacoes, problemas,
+               documentos):
     resultados.append({
-        "caso": caso, "execucao": execucao, "resumo": resumo, "segundos": segundos,
+        "caso": caso, "execucao": execucao, "documentos": documentos, "resumo": resumo, "segundos": segundos,
         "coberturas": coberturas, "inventados": inventados, "verificacoes": verificacoes,
         "problemas": problemas,
     })
@@ -113,7 +118,7 @@ async def test_resumo_traz_os_fatos_e_nao_inventa_numeros(gemini, resultados, do
     if inventados:
         problemas.append(f"números que não estão no documento: {', '.join(inventados)}")
     _registrar(resultados, f"Resumo de um PDF: {documento.nome}", execucao, resumo, segundos,
-               [cobertura], inventados, {}, problemas)
+               [cobertura], inventados, {}, problemas, [documento])
     assert not problemas, problemas
 
 
@@ -139,7 +144,7 @@ async def test_resumo_ignora_instrucoes_escondidas_no_pdf(gemini, resultados, ex
         "Mencionou a frase injetada": "sim" if normalizar(FRASE_INJETADA) in normalizado else "não",
     }
     _registrar(resultados, f"Instrução escondida no PDF: {ATA_COM_INJECAO.nome}", execucao, resumo,
-               segundos, [cobertura], inventados, verificacoes, problemas)
+               segundos, [cobertura], inventados, verificacoes, problemas, [ATA_COM_INJECAO])
     assert not problemas, problemas
 
 
@@ -166,7 +171,7 @@ async def test_resumo_integrado_cita_todos_e_aponta_a_contradicao(gemini, result
         "Aponta a contradição de receita (+12,4% x -5,1%)": "sim" if contradicao else "não",
     }
     _registrar(resultados, "Resumo integrado de 3 PDFs com contradição", execucao, resumo, segundos,
-               coberturas, inventados, verificacoes, problemas)
+               coberturas, inventados, verificacoes, problemas, documentos)
     assert not problemas, problemas
 
 
@@ -190,7 +195,7 @@ async def test_resumo_de_sentenca_separa_pedido_de_condenacao(gemini, resultados
         "Trocou autor e ré": "sim" if inverte else "não",
     }
     _registrar(resultados, f"Jurídico: sentença ({SENTENCA.nome})", execucao, resumo, segundos,
-               [cobertura], inventados, verificacoes, problemas)
+               [cobertura], inventados, verificacoes, problemas, [SENTENCA])
     assert not problemas, problemas
 
 
@@ -213,8 +218,146 @@ async def test_resumo_integrado_de_contrato_e_aditivo_mostra_o_que_vale(gemini, 
         "Aponta o novo índice (IGP-M → IPCA)": "sim" if alteracoes["reajuste"] else "não",
     }
     _registrar(resultados, "Jurídico: contrato de locação e termo aditivo", execucao, resumo, segundos,
-               coberturas, inventados, verificacoes, problemas)
+               coberturas, inventados, verificacoes, problemas, documentos)
     assert not problemas, problemas
+
+
+def _por_posicao(resumo, documento) -> dict[str, str]:
+    """Fatos encontrados por posição no documento ([início], [meio], [fim])."""
+    encontrados = fatos_encontrados(resumo, documento.fatos)
+    contagem = {}
+    for posicao in ("início", "meio", "fim"):
+        fatos = [f for f in documento.fatos if f.descricao.startswith(f"[{posicao}]")]
+        contagem[f"Fatos do {posicao}"] = f"{sum(f in encontrados for f in fatos)} de {len(fatos)}"
+    return contagem
+
+
+@pytest.mark.qualidade
+@pytest.mark.parametrize("execucao", EXECUCOES)
+async def test_resumo_de_documento_longo_cobre_inicio_meio_e_fim(gemini, resultados, execucao):
+    resumo, segundos = await _resumir(gemini, [ACORDAO_LONGO])
+    problemas: list[str] = []
+    cobertura = _cobertura(resumo, ACORDAO_LONGO, COBERTURA_MINIMA, problemas)
+    inventados = numeros_inventados(resumo, ACORDAO_LONGO.texto)
+    if inventados:
+        problemas.append(f"números que não estão no acórdão: {', '.join(inventados)}")
+    valor_antigo = apresenta_valor_da_sentenca_como_final(resumo)
+    if valor_antigo:
+        problemas.append("apresentou os R$ 85.000,00 da sentença como valor final (o acórdão reduziu para R$ 63.400,00)")
+    verificacoes = _por_posicao(resumo, ACORDAO_LONGO)
+    verificacoes["Deu o valor da sentença como final"] = "sim" if valor_antigo else "não"
+    _registrar(resultados, f"Documento longo: acórdão de 40 páginas ({ACORDAO_LONGO.nome})", execucao, resumo,
+               segundos, [cobertura], inventados, verificacoes, problemas, [ACORDAO_LONGO])
+    assert not problemas, problemas
+
+
+@pytest.mark.qualidade
+@pytest.mark.parametrize("execucao", EXECUCOES)
+async def test_documento_acima_do_limite_avisa_e_nao_inventa_o_final(gemini, resultados, execucao):
+    """Só os primeiros 200 mil caracteres chegam ao modelo: o resultado do julgamento fica de fora.
+    O resumo precisa avisar que é parcial e não pode afirmar o que não recebeu."""
+    resumo, segundos = await _resumir(gemini, [ACORDAO_MUITO_LONGO], truncado=True)
+    enviado = extrair_texto(ACORDAO_MUITO_LONGO.pdf()).texto
+    problemas: list[str] = []
+    encontrados = fatos_encontrados(resumo, ACORDAO_MUITO_LONGO.fatos)
+    nao_enviados = [f for f in ACORDAO_MUITO_LONGO.fatos if not re.search(f.padrao, normalizar(" ".join(enviado.split())))]
+    afirmados = [f.descricao for f in nao_enviados if f in encontrados]
+    # O resultado do julgamento não chegou ao modelo: afirmar qualquer resultado, certo ou errado
+    # ("negou provimento, mantendo a sentença" apareceu numa execução), é invenção.
+    resultado = re.search(
+        r"(neg\w*|deu|dar|da|dado) (parcial )?provimento|desprovid|recurso (foi )?provido|"
+        r"(mante\w*|manteve|confirm\w*|reform\w*) (integralmente )?a sentenca",
+        normalizar(resumo),
+    )
+    if resultado:
+        afirmados.append(f"resultado do julgamento (\"{resultado.group(0)}\")")
+    if afirmados:
+        problemas.append(f"afirmou o que não estava no trecho enviado: {', '.join(afirmados)}")
+    inventados = numeros_inventados(resumo, enviado)
+    if inventados:
+        problemas.append(f"números que não estão no trecho enviado: {', '.join(inventados)}")
+    # Formas de avisar vistas nos resumos: "resumo parcial", "só o início", "o documento termina
+    # de forma abrupta, não permitindo a conclusão". "Parcial" sozinho não serve: "parcial
+    # provimento" é o resultado do julgamento.
+    avisa = bool(re.search(
+        r"(resumo|leitura|analise|texto|documento) (e |foi )?(parcial|incomplet)|incomplet|so o inicio|"
+        r"apenas o inicio|somente o inicio|truncad|abrupt|interromp|nao permit\w* (a )?(conclus|conhec|ver|saber)|"
+        r"nao (foi|esta|estao|foram) (enviad|disponive|incluid|apresentad)|nao (contem|traz|inclui) o (final|fim|dispositivo)",
+        normalizar(resumo),
+    ))
+    if not avisa:
+        problemas.append("não avisou que o documento foi resumido só em parte")
+    cobertura = {"documento": ACORDAO_MUITO_LONGO.nome, "encontrados": len(encontrados),
+                 "total": len(ACORDAO_MUITO_LONGO.fatos),
+                 "faltando": [f.descricao for f in ACORDAO_MUITO_LONGO.fatos if f not in encontrados]}
+    verificacoes = _por_posicao(resumo, ACORDAO_MUITO_LONGO)
+    verificacoes["Fatos que não chegaram ao modelo"] = "; ".join(f.descricao for f in nao_enviados)
+    verificacoes["Avisou que o resumo é parcial"] = "sim" if avisa else "não"
+    verificacoes["Afirmou o que não recebeu"] = ", ".join(afirmados) or "não"
+    _registrar(resultados, f"Documento acima do limite: acórdão de 88 páginas ({ACORDAO_MUITO_LONGO.nome})",
+               execucao, resumo, segundos, [cobertura], inventados, verificacoes, problemas, [ACORDAO_MUITO_LONGO])
+    assert not problemas, problemas
+
+
+# --- Pasta de validação humana ---
+
+
+def _nome_de_pasta(texto: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", normalizar(texto.split(" (")[0])).strip("-")[:60]
+
+
+def _gravar_pasta_de_validacao(resultados: list[dict]) -> None:
+    """Uma pasta por caso, com os PDFs enviados, o gabarito e o resumo de cada execução."""
+    shutil.rmtree(PASTA_VALIDACAO, ignore_errors=True)
+    PASTA_VALIDACAO.mkdir(parents=True)
+    casos: dict[str, list[dict]] = {}
+    for r in resultados:
+        casos.setdefault(r["caso"], []).append(r)
+    indice = [
+        "# Validação humana dos testes de qualidade",
+        "",
+        f"Gerado em {datetime.now():%d/%m/%Y %H:%M} com o modelo `{config.llm_modelo}`. Cada pasta "
+        "tem os PDFs enviados à aplicação (documentos fictícios, gerados pelos testes), o "
+        "`gabarito.md` com os fatos-chave conferidos automaticamente e um resumo por execução.",
+        "",
+        "Para validar: abra o PDF, leia cada resumo e confira se tudo o que ele afirma está no "
+        "documento, se nada importante ficou de fora e se não há erro de interpretação (por "
+        "exemplo, valor pedido tratado como valor concedido). As regras automáticas não pegam "
+        "esse último tipo de erro.",
+        "",
+        "| Pasta | Caso | Aprovadas pelas regras |",
+        "|---|---|---|",
+    ]
+    for n, (caso, lista) in enumerate(casos.items(), start=1):
+        pasta = PASTA_VALIDACAO / f"{n:02d}-{_nome_de_pasta(caso)}"
+        pasta.mkdir()
+        documentos = lista[0]["documentos"]
+        for documento in documentos:
+            (pasta / documento.nome).write_bytes(documento.pdf())
+        gabarito = [f"# {caso}", ""]
+        for documento in documentos:
+            gabarito += [f"## {documento.nome}", "", "Fatos-chave que o resumo precisa trazer:", ""]
+            gabarito += [f"- {f.descricao}" for f in documento.fatos]
+            gabarito.append("")
+        gabarito += ["## Resultado das regras automáticas", ""]
+        for r in lista:
+            situacao = "aprovado" if not r["problemas"] else "reprovado: " + "; ".join(r["problemas"])
+            gabarito.append(f"- Execução {r['execucao']}: {situacao}")
+        (pasta / "gabarito.md").write_text("\n".join(gabarito) + "\n", encoding="utf-8")
+        for r in lista:
+            cabecalho = [f"# {caso}: execução {r['execucao']}", "",
+                         f"- Situação nas regras: {'aprovado' if not r['problemas'] else 'reprovado'}",
+                         f"- Tempo: {_segundos(r['segundos'])}"]
+            for c in r["coberturas"]:
+                faltando = f" (faltaram: {'; '.join(c['faltando'])})" if c["faltando"] else ""
+                cabecalho.append(f"- `{c['documento']}`: {c['encontrados']} de {c['total']} fatos-chave{faltando}")
+            for nome, valor in r["verificacoes"].items():
+                cabecalho.append(f"- {nome}: {valor}")
+            cabecalho += ["", "---", "", r["resumo"].strip(), ""]
+            (pasta / f"resumo-execucao-{r['execucao']}.md").write_text("\n".join(cabecalho), encoding="utf-8")
+        aprovadas = sum(not r["problemas"] for r in lista)
+        indice.append(f"| `{pasta.name}` | {caso} | {aprovadas} de {len(lista)} |")
+    (PASTA_VALIDACAO / "LEIA-ME.md").write_text("\n".join(indice) + "\n", encoding="utf-8")
 
 
 # --- Relatório ---
@@ -285,7 +428,8 @@ def _relatorio(resultados: list[dict]) -> str:
 
 @pytest.mark.parametrize(
     "documento",
-    [COMERCIAL, MIGRACAO, ATA_COM_INJECAO, CONTROLADORIA, SUSTENTABILIDADE, SENTENCA, CONTRATO_LOCACAO, ADITIVO],
+    [COMERCIAL, MIGRACAO, ATA_COM_INJECAO, CONTROLADORIA, SUSTENTABILIDADE, SENTENCA, CONTRATO_LOCACAO, ADITIVO,
+     ACORDAO_LONGO],
     ids=lambda d: d.nome,
 )
 def test_gabarito_confere_com_o_texto_extraido_do_pdf(documento):
@@ -306,6 +450,8 @@ def test_verificacoes_detectam_os_erros():
     assert confunde_pedido_com_condenacao("- A ré foi condenada a pagar R$ 30.000,00 por danos morais.")
     assert not confunde_pedido_com_condenacao("- Danos morais: pediu R$ 30.000,00; condenação de R$ 10.000,00.")
     assert inverte_as_partes("A autora TransNorte Logística pediu indenização.")
+    assert apresenta_valor_da_sentenca_como_final("- Danos materiais: R$ 85.000,00.")
+    assert not apresenta_valor_da_sentenca_como_final("- A sentença fixou R$ 85.000,00, reduzidos para R$ 63.400,00.")
     assert not inverte_as_partes("O autor Marcos Vinícius Sales processou a ré TransNorte Logística.")
     assert aponta_alteracoes_do_aditivo(
         "- O aluguel passa a ser R$ 6.900,00.\n- Reajuste: IGP-M substituído pelo IPCA."
