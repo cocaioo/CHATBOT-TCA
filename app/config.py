@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -43,11 +44,15 @@ class Config(BaseSettings):
     # Resumo de documentos (RF-004): limites da extração de texto, para proteger a memória
     # da t3.micro e o tamanho da entrada enviada ao modelo
     resumo_max_paginas: int = 300
+    # Resumo integrado (RF-005): PDFs por seleção; os limites abaixo valem para a seleção inteira
+    resumo_max_arquivos: int = Field(10, ge=2)
     resumo_max_caracteres: int = 400_000
     # Tempo máximo de extração, conferido entre as páginas; o que já foi lido é resumido
     resumo_extracao_max_segundos: float = 30
-    # Extrações de PDF ao mesmo tempo; as demais esperam na fila
+    # Extrações de PDF ao mesmo tempo; as demais esperam na fila, por no máximo
+    # RESUMO_FILA_MAX_SEGUNDOS (depois disso, 503)
     extracao_pdf_simultaneas: int = 2
+    resumo_fila_max_segundos: float = 30
 
     # LLM (seção 9, decisão 8): Gemini 3.1 Flash-Lite; "falso" é o modelo simulado dos testes
     llm_provedor: str = "gemini"
@@ -75,6 +80,13 @@ class Config(BaseSettings):
         "dano ou atividade perigosa, não forneça instruções que facilitem esse dano e ofereça "
         "uma alternativa segura quando possível."
     )
+
+    @model_validator(mode="after")
+    def _limites_do_resumo(self) -> "Config":
+        # Cada PDF de uma seleção precisa de pelo menos um caractere do limite
+        if self.resumo_max_caracteres < self.resumo_max_arquivos:
+            raise ValueError("RESUMO_MAX_CARACTERES deve ser maior ou igual a RESUMO_MAX_ARQUIVOS")
+        return self
 
 
 config = Config()
