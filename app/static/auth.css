@@ -1,0 +1,171 @@
+.auth-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+  padding: 4px;
+  margin: 18px 0;
+  border-radius: 11px;
+  background: #f0f1f8;
+}
+
+.auth-tab {
+  min-height: 38px;
+  border: 0;
+  border-radius: 8px;
+  color: #65697e;
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.auth-tab.is-active {
+  color: #4443a8;
+  background: #fff;
+  box-shadow: 0 1px 5px rgba(34, 36, 62, .1);
+}
+
+.auth-form .field-group small,
+.avatar-controls small {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.field-group textarea {
+  width: 100%;
+  min-height: 84px;
+  padding: 10px 12px;
+  border: 1px solid #d7d8e6;
+  border-radius: 10px;
+  color: #202336;
+  background: #fff;
+  font: inherit;
+  font-size: 14px;
+  resize: vertical;
+}
+
+.field-group input:focus-visible,
+.field-group textarea:focus-visible {
+  outline: 2px solid #6968dc;
+  outline-offset: 1px;
+}
+
+.optional-label {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.account-edit-card {
+  margin-top: 18px;
+  padding: clamp(18px, 4vw, 26px);
+}
+
+.account-edit-card h2 {
+  margin: 0 0 18px;
+  color: #26283d;
+  font-size: 17px;
+}
+
+.account-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 16px;
+}
+
+.form-feedback {
+  margin: 2px 0 14px;
+  color: #9e2f3b;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.form-feedback.is-success {
+  color: #1f6b4d;
+}
+
+.avatar-editor {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+
+.profile-avatar-preview {
+  width: 84px;
+  height: 84px;
+  flex: 0 0 84px;
+  border-radius: 50%;
+  object-fit: cover;
+  background: #efefff;
+}
+
+.profile-avatar-initial {
+  display: grid;
+  place-items: center;
+  color: #5554c5;
+  font-size: 26px;
+  font-weight: 700;
+}
+
+.avatar-controls {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.file-picker {
+  cursor: pointer;
+}
+
+.avatar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+[data-theme="dark"] .auth-tabs {
+  background: #1d1e2a;
+}
+
+[data-theme="dark"] .auth-tab {
+  color: #c1c3d4;
+}
+
+[data-theme="dark"] .auth-tab.is-active {
+  color: #e2e1ff;
+  background: #303143;
+}
+
+[data-theme="dark"] .field-group textarea {
+  border-color: #46485d;
+  color: #f1f1fa;
+  background: #1b1c27;
+}
+
+[data-theme="dark"] .account-edit-card h2 {
+  color: #e7e8f4;
+}
+
+[data-theme="dark"] .form-feedback.is-success {
+  color: #9de2c4;
+}
+
+@media (max-width: 720px) {
+  .account-fields {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 460px) {
+  .avatar-editor {
+    align-items: flex-start;
+  }
+
+  .avatar-actions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+}

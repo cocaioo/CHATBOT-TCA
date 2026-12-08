@@ -16,9 +16,11 @@
   </script>
   <link rel="stylesheet" href="/static/style.css">
   <link rel="stylesheet" href="/static/dashboard.css">
+  <link rel="stylesheet" href="/static/auth.css">
   <script src="/static/vendor/marked.js" defer></script>
   <script src="/static/vendor/purify.min.js" defer></script>
   <script src="/static/dashboard.js" defer></script>
+  <script src="/static/auth.js" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#conteudo">Pular para o conteúdo</a>
@@ -36,7 +38,6 @@
         </span>
         <span class="brand-name">Resumos <strong>TCA</strong></span>
       </a>
-
       <div class="topbar-actions">
         <nav class="topbar-nav topbar-links" aria-label="Links externos">
           <a class="nav-link" href="/monitoramento">Monitoramento</a>
@@ -50,7 +51,6 @@
           </a>
           <button class="btn btn-secondary btn-sm" id="btn-logout" type="button">Sair</button>
         </div>
-
         <button class="theme-button" id="theme-toggle" type="button" aria-label="Alternar tema">
           <svg class="theme-icon-moon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
             <path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
@@ -95,10 +95,14 @@
       <!-- Login (ponto de encaixe da tela de autenticação da #16) -->
       <section id="view-auth" class="auth-fallback" hidden>
         <p class="eyebrow">ACESSO</p>
-        <h1 class="state-title">Entrar na conta</h1>
+        <h1 class="state-title" id="auth-title">Entrar na conta</h1>
         <p class="dash-subtitle auth-subtitle">
           Faça login com seu username ou e-mail para gerenciar PDFs e resumos.
         </p>
+        <div class="auth-tabs" role="tablist" aria-label="Acesso à conta">
+          <button class="auth-tab is-active" id="tab-login" type="button" role="tab" aria-selected="true" aria-controls="quick-login-form">Entrar</button>
+          <button class="auth-tab" id="tab-register" type="button" role="tab" aria-selected="false" aria-controls="register-form">Criar conta</button>
+        </div>
         <div id="quick-login-error" class="feedback-banner is-error" role="alert" hidden></div>
         <form id="quick-login-form">
           <div class="field-group">
@@ -111,9 +115,37 @@
           </div>
           <button class="btn btn-primary btn-block" type="submit">Entrar</button>
         </form>
-        <p class="dash-subtitle auth-footnote">
-          Ainda não tem conta? Crie uma em <a class="nav-link" href="/docs#/Autentica%C3%A7%C3%A3o/registrar_auth_registro_post" target="_blank" rel="noopener">/docs</a>.
-        </p>
+        <form id="register-form" class="auth-form" hidden>
+          <div class="field-group">
+            <label for="register-name">Nome completo</label>
+            <input id="register-name" name="nome_completo" type="text" required minlength="2" maxlength="120" autocomplete="name">
+          </div>
+          <div class="field-group">
+            <label for="register-username">Username</label>
+            <input id="register-username" name="username" type="text" required minlength="3" maxlength="30" pattern="[A-Za-z0-9_.]{3,30}" autocomplete="username">
+            <small>Use de 3 a 30 letras, números, ponto ou sublinhado.</small>
+          </div>
+          <div class="field-group">
+            <label for="register-email">E-mail</label>
+            <input id="register-email" name="email" type="email" required maxlength="254" autocomplete="email">
+          </div>
+          <div class="field-group">
+            <label for="register-password">Senha</label>
+            <input id="register-password" name="senha" type="password" required minlength="8" maxlength="128" autocomplete="new-password">
+            <small>Use pelo menos 8 caracteres.</small>
+          </div>
+          <div class="field-group">
+            <label for="register-description">Descrição <span class="optional-label">(opcional)</span></label>
+            <textarea id="register-description" name="descricao" rows="3" maxlength="500"></textarea>
+          </div>
+          <div class="field-group">
+            <label for="register-image">Imagem de perfil <span class="optional-label">(opcional)</span></label>
+            <input id="register-image" name="imagem" type="file" accept="image/png,image/jpeg,image/webp">
+            <small>PNG, JPEG ou WebP; até 2 MB.</small>
+          </div>
+          <p id="register-feedback" class="form-feedback" role="status" hidden></p>
+          <button class="btn btn-primary btn-block" type="submit">Criar conta</button>
+        </form>
       </section>
 
       <!-- Painel principal: Arquivos (#17) e Resumos (#18) -->
@@ -121,12 +153,12 @@
         <div class="dash-header">
           <div>
             <p class="eyebrow">PAINEL DE DOCUMENTOS</p>
-            <h1 id="dash-title" tabindex="-1">Meus PDFs e Resumos</h1>
-            <p class="dash-subtitle">Envie documentos PDF e gere resumos individuais ou integrados.</p>
+            <h1 id="dash-title" tabindex="-1">Meus arquivos</h1>
+            <p class="dash-subtitle" id="dash-subtitle">Envie e organize seus documentos PDF.</p>
             <button class="btn btn-primary dash-upload-shortcut" id="btn-upload-shortcut" type="button">Enviar PDF</button>
           </div>
 
-          <aside class="quota-card" aria-label="Uso da cota de armazenamento">
+          <aside class="quota-card" id="quota-card" aria-label="Uso da cota de armazenamento">
             <div class="quota-top">
               <span>Armazenamento</span>
               <span id="quota-text">0 B de 500 MB (0%)</span>
@@ -137,9 +169,9 @@
           </aside>
         </div>
 
-        <div class="dash-grid" id="dash-grid">
+        <div class="dash-grid is-single-panel" id="dash-grid">
           <!-- Coluna 1: Arquivos PDF (#17) -->
-          <section class="panel-card" aria-labelledby="heading-files">
+          <section class="panel-card" id="files-panel" aria-labelledby="heading-files">
             <div class="panel-header">
               <h2 id="heading-files" tabindex="-1">Documentos PDF</h2>
               <span class="panel-meta" id="files-total-meta">0 arquivos</span>
@@ -171,7 +203,7 @@
           </section>
 
           <!-- Coluna 2: Resumos (#18) -->
-          <section class="panel-card" aria-labelledby="heading-summaries">
+          <section class="panel-card" id="summaries-panel" aria-labelledby="heading-summaries" hidden>
             <div class="panel-header">
               <h2 id="heading-summaries" tabindex="-1">Resumos Gerados</h2>
               <span class="panel-meta" id="summaries-total-meta">0 resumos</span>
@@ -250,6 +282,67 @@
             <div><dt>Descrição</dt><dd id="profile-description"></dd></div>
             <div><dt>Conta criada em</dt><dd id="profile-created"></dd></div>
           </dl>
+        </section>
+        <section class="panel-card account-edit-card" aria-labelledby="profile-edit-heading">
+          <h2 id="profile-edit-heading">Editar dados</h2>
+          <form id="profile-edit-form">
+            <div class="account-fields">
+              <div class="field-group">
+                <label for="edit-name">Nome completo</label>
+                <input id="edit-name" name="nome_completo" type="text" required minlength="2" maxlength="120" autocomplete="name">
+              </div>
+              <div class="field-group">
+                <label for="edit-username">Username</label>
+                <input id="edit-username" name="username" type="text" required minlength="3" maxlength="30" pattern="[A-Za-z0-9_.]{3,30}" autocomplete="username">
+              </div>
+              <div class="field-group">
+                <label for="edit-email">E-mail</label>
+                <input id="edit-email" name="email" type="email" required maxlength="254" autocomplete="email">
+              </div>
+              <div class="field-group">
+                <label for="edit-description">Descrição</label>
+                <textarea id="edit-description" name="descricao" rows="3" maxlength="500"></textarea>
+              </div>
+            </div>
+            <p id="profile-edit-feedback" class="form-feedback" role="status" hidden></p>
+            <button class="btn btn-primary" type="submit">Salvar dados</button>
+          </form>
+        </section>
+
+        <section class="panel-card account-edit-card" aria-labelledby="profile-image-heading">
+          <h2 id="profile-image-heading">Imagem de perfil</h2>
+          <div class="avatar-editor">
+            <img id="edit-avatar-preview" class="profile-avatar-preview" alt="Pré-visualização da imagem de perfil" hidden>
+            <span id="edit-avatar-initial" class="profile-avatar-preview profile-avatar-initial" aria-hidden="true">?</span>
+            <div class="avatar-controls">
+              <label class="btn btn-secondary file-picker" for="edit-profile-image">Escolher imagem</label>
+              <input id="edit-profile-image" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+              <small>PNG, JPEG ou WebP; até 2 MB.</small>
+              <div class="avatar-actions">
+                <button class="btn btn-primary" id="upload-profile-image" type="button">Enviar imagem</button>
+                <button class="btn btn-danger" id="remove-profile-image" type="button">Remover imagem</button>
+              </div>
+            </div>
+          </div>
+          <p id="image-feedback" class="form-feedback" role="status" hidden></p>
+        </section>
+
+        <section class="panel-card account-edit-card" aria-labelledby="profile-password-heading">
+          <h2 id="profile-password-heading">Trocar senha</h2>
+          <form id="password-form">
+            <div class="account-fields">
+              <div class="field-group">
+                <label for="current-password">Senha atual</label>
+                <input id="current-password" name="senha_atual" type="password" required maxlength="128" autocomplete="current-password">
+              </div>
+              <div class="field-group">
+                <label for="new-password">Nova senha</label>
+                <input id="new-password" name="senha_nova" type="password" required minlength="8" maxlength="128" autocomplete="new-password">
+              </div>
+            </div>
+            <p id="password-feedback" class="form-feedback" role="status" hidden></p>
+            <button class="btn btn-primary" type="submit">Atualizar senha</button>
+          </form>
         </section>
       </main>
     </div>

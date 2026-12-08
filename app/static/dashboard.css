@@ -205,6 +205,10 @@
   align-items: start;
 }
 
+.dash-grid.is-single-panel {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .panel-card {
   min-width: 0;
   padding: 22px 24px;
