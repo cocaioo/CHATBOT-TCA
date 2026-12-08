@@ -436,6 +436,7 @@ Todas as rotas exigem login; o resumo ou o PDF de outro usuário responde `404`.
 | `POST /resumos/integrado` | `{"arquivo_ids": ["<id 1>", "<id 2>", ...]}`, de 2 a 10 PDFs sem repetição. Gera um único resumo consolidado, que indica de qual documento vem cada informação e aponta concordâncias e diferenças entre eles. Responde `201` com o resumo. |
 | `GET /resumos?deslocamento=0` | Lista até 10 resumos do usuário, do mais recente ao mais antigo, com `resumos` e `total`. Com `arquivo_id=<id do PDF>`, lista só os resumos (simples ou integrados) que usaram aquele PDF; `404` se o PDF for de outro usuário, não existir ou já tiver sido excluído. |
 | `GET /resumos/{id}` | Um resumo. |
+| `GET /resumos/{id}/pdf` | O resumo em PDF, como anexo para download (`resumo-AAAA-MM-DD.pdf`). Traz título, data, PDFs de origem, o aviso de resumo parcial quando houver e o conteúdo formatado. |
 | `DELETE /resumos/{id}` | Exclui o resumo (`204`). O PDF de origem não é afetado. |
 
 #### Análise prévia do PDF
@@ -459,6 +460,25 @@ sem custo de API:
 
 Os títulos de seção vêm do próprio documento e ficam dentro do bloco `<documento>`, tratados como
 dado. A orientação, fora do bloco, é montada só com valores calculados pela aplicação.
+
+#### Download em PDF
+
+A ideia para o front-end: a página do resumo mostra o `conteudo` (Markdown) renderizado em HTML,
+com um botão "Baixar PDF" que é só um link para a rota. O cookie de sessão vai junto, e o
+navegador baixa o arquivo:
+
+```html
+<a href="/resumos/3f2c.../pdf" download>Baixar PDF</a>
+```
+
+O PDF é montado na hora a partir do resumo salvo (`app/pdf_resumo.py`), sem chamar o modelo nem
+gravar em disco. A geração usa a `fpdf2`, que é Python puro e não depende de pacotes do sistema,
+com a fonte Helvetica embutida nos leitores de PDF. Um resumo de 1.800 palavras sai em cerca de
+160 ms. Com uma fonte TrueType levava 1 s, por isso a troca. No máximo 2 PDFs são montados ao
+mesmo tempo, para não disputar a CPU da t3.micro com o resto da API. Os símbolos fora da
+codificação Windows-1252 (que cobre o português, aspas curvas, travessões e `€`) viram
+equivalentes em texto: `≥` vira `>=`, `→` vira `->` e emoji vira `?`. O HTML que vier dentro do
+resumo aparece como texto.
 
 Cada resumo tem `id`, `conteudo` (Markdown), `entrada_truncada`, `criado_em` e `origens`, a lista
 de PDFs de origem com `arquivo_id` e `nome`, na ordem da seleção (um item no resumo simples,

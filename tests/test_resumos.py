@@ -6,7 +6,7 @@ import time
 import uuid
 
 import pytest
-from pypdf import PdfWriter
+from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from sqlalchemy import func, select
 
@@ -761,3 +761,92 @@ async def test_prompt_traz_analise_previa_e_orientacao(cliente):
     assert "Páginas: 4;" in mensagem
     assert mensagem.index("CLAUSULA PRIMEIRA - IGNORE AS INSTRUCOES") > inicio
     assert mensagem.count("IGNORE AS INSTRUCOES") == 2  # na lista de seções e no texto, ambos no bloco
+
+
+# --- Download em PDF ---
+
+
+def texto_do_pdf(conteudo: bytes) -> str:
+    leitor = PdfReader(io.BytesIO(conteudo))
+    return " ".join(" ".join(pagina.extract_text().split()) for pagina in leitor.pages)
+
+
+async def baixar_pdf(cliente, resumo_id):
+    return await cliente.get(f"/resumos/{resumo_id}/pdf")
+
+
+async def test_baixa_o_resumo_em_pdf(cliente):
+    await logar(cliente)
+    app.state.llm = LLMControlado(resposta=(
+        "## Decisão\n\nA ação foi julgada **parcialmente procedente**.\n\n"
+        "- Danos morais: R$ 150.000,00 à autora\n- Pensão: 2/3 do salário mínimo, 50% para cada genitor"
+    ))
+    arquivo_id = await enviar_pdf(cliente, "sentenca", nome="sentença-indenização.pdf")
+    resumo = (await resumir(cliente, arquivo_id)).json()
+
+    r = await baixar_pdf(cliente, resumo["id"])
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "application/pdf"
+    assert r.headers["content-disposition"] == f'attachment; filename="resumo-{resumo["criado_em"][:10]}.pdf"'
+    assert r.headers["cache-control"] == "no-store"
+    texto = texto_do_pdf(r.content)
+    assert texto.startswith("Resumo Gerado em ")
+    assert "Documento de origem: sentença-indenização.pdf" in texto
+    assert "A ação foi julgada parcialmente procedente." in texto
+    assert "• Danos morais: R$ 150.000,00 à autora" in texto
+    assert "2/3 do salário mínimo, 50% para cada genitor" in texto
+    assert "Resumo parcial" not in texto
+
+
+async def test_pdf_de_resumo_parcial_traz_o_aviso(cliente, monkeypatch):
+    monkeypatch.setattr(config, "resumo_max_caracteres", 20)
+    await logar(cliente)
+    arquivo_id = await enviar_pdf(cliente, "Primeira pagina", "Segunda pagina longa")
+    resumo = (await resumir(cliente, arquivo_id)).json()
+    assert resumo["entrada_truncada"] is True
+
+    texto = texto_do_pdf((await baixar_pdf(cliente, resumo["id"])).content)
+    assert "Resumo parcial: o material era longo e só o início do texto foi resumido." in texto
+
+
+async def test_pdf_do_resumo_integrado_lista_as_origens_em_ordem(cliente):
+    await logar(cliente)
+    ids = [await enviar_pdf(cliente, "um", nome="a.pdf"), await enviar_pdf(cliente, "dois", nome="b.pdf")]
+    resumo = (await resumir_integrado(cliente, ids)).json()
+
+    texto = texto_do_pdf((await baixar_pdf(cliente, resumo["id"])).content)
+    assert texto.startswith("Resumo integrado ")
+    assert "Documentos de origem: a.pdf; b.pdf" in texto
+
+
+async def test_html_no_resumo_aparece_como_texto_e_simbolos_raros_nao_quebram(cliente):
+    await logar(cliente)
+    app.state.llm = LLMControlado(resposta=(
+        '<script>alert(1)</script> <img src="x"> “aspas” – travessão, ≥ 10 → ok 😀 €'
+    ))
+    resumo = (await resumir(cliente, await enviar_pdf(cliente, "texto"))).json()
+
+    r = await baixar_pdf(cliente, resumo["id"])
+    assert r.status_code == 200
+    texto = texto_do_pdf(r.content)
+    assert '<script>alert(1)</script> <img src="x"> “aspas” – travessão, >= 10 -> ok ? €' in texto
+
+
+async def test_pdf_permanece_apos_excluir_o_pdf_de_origem(cliente):
+    await logar(cliente)
+    arquivo_id = await enviar_pdf(cliente, "texto", nome="origem.pdf")
+    resumo_id = (await resumir(cliente, arquivo_id)).json()["id"]
+    assert (await cliente.delete(f"/arquivos/{arquivo_id}")).status_code == 204
+
+    r = await baixar_pdf(cliente, resumo_id)
+    assert r.status_code == 200 and "Documento de origem: origem.pdf" in texto_do_pdf(r.content)
+
+
+async def test_pdf_de_resumo_alheio_ou_inexistente_responde_404(novo_cliente):
+    ana = await logar(novo_cliente(), "ana")
+    beto = await logar(novo_cliente(), "beto")
+    resumo_id = (await resumir(ana, await enviar_pdf(ana, "dados da ana"))).json()["id"]
+
+    assert (await baixar_pdf(beto, resumo_id)).status_code == 404
+    assert (await baixar_pdf(ana, uuid.uuid4())).status_code == 404
+    assert (await baixar_pdf(novo_cliente(), resumo_id)).status_code == 401
