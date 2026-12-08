@@ -21,9 +21,13 @@
   <script src="/static/dashboard.js" defer></script>
 </head>
 <body>
+  <a class="skip-link" href="#conteudo">Pular para o conteúdo</a>
+  <!-- Regiões de anúncio para leitores de tela (o texto é trocado por showFeedback/announce) -->
+  <div id="live-status" class="sr-only" role="status" aria-live="polite"></div>
+  <div id="live-alert" class="sr-only" role="alert" aria-live="assertive"></div>
   <div class="app-shell">
     <header class="topbar">
-      <a class="brand" href="/" aria-label="Início">
+      <a class="brand" href="#/arquivos" aria-label="Resumos TCA, início">
         <span class="brand-mark" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none">
             <path d="M7 3h7l5 5v11a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
@@ -34,16 +38,16 @@
       </a>
 
       <div class="topbar-actions">
-        <nav class="topbar-nav" aria-label="Navegação">
+        <nav class="topbar-nav topbar-links" aria-label="Links externos">
           <a class="nav-link" href="/monitoramento">Monitoramento</a>
           <a class="nav-link" href="/docs" target="_blank" rel="noopener">API</a>
         </nav>
 
         <div id="topbar-user-controls" class="topbar-nav" hidden>
-          <div class="user-pill">
-            <span class="user-avatar" id="topbar-avatar">?</span>
-            <span id="topbar-username">usuário</span>
-          </div>
+          <a class="user-pill" id="topbar-profile-link" href="#/perfil" aria-label="Meu perfil">
+            <span class="user-avatar" id="topbar-avatar" aria-hidden="true">?</span>
+            <span class="user-name" id="topbar-username">usuário</span>
+          </a>
           <button class="btn btn-secondary btn-sm" id="btn-logout" type="button">Sair</button>
         </div>
 
@@ -59,132 +63,195 @@
       </div>
     </header>
 
-    <!-- Bloco de autenticação (ponto de encaixe da Issue #16 do Anderson) -->
-    <section id="view-auth" class="auth-fallback" hidden>
-      <p class="eyebrow">ACESSO</p>
-      <h1 style="font-size: 26px; margin-bottom: 8px;">Entrar na conta</h1>
-      <p class="dash-subtitle" style="margin-bottom: 20px;">
-        Faça login com seu username ou e-mail para gerenciar PDFs e resumos.
-      </p>
-      <div id="quick-login-error" class="feedback-banner is-error" hidden></div>
-      <form id="quick-login-form">
-        <div class="field-group">
-          <label for="quick-login-user">Username ou e-mail</label>
-          <input id="quick-login-user" type="text" required autocomplete="username">
-        </div>
-        <div class="field-group">
-          <label for="quick-login-pass">Senha</label>
-          <input id="quick-login-pass" type="password" required autocomplete="current-password">
-        </div>
-        <button class="btn btn-primary" type="submit" style="width: 100%; margin-top: 6px;">Entrar</button>
-      </form>
-      <p class="dash-subtitle" style="margin-top: 14px; font-size: 12px;">
-        Ainda não tem conta? Crie uma em <a class="nav-link" href="/docs#/Autentica%C3%A7%C3%A3o/registrar_auth_registro_post" target="_blank">/docs</a> enquanto a tela de cadastro do #16 é integrada.
-      </p>
-    </section>
+    <!-- Menu de navegação pós-login (#18) -->
+    <nav class="app-nav" id="app-nav" aria-label="Navegação principal" hidden>
+      <a class="app-nav-link" href="#/arquivos" data-route="arquivos">Arquivos</a>
+      <a class="app-nav-link" href="#/resumos" data-route="resumos">Resumos</a>
+      <a class="app-nav-link" href="#/perfil" data-route="perfil">Perfil</a>
+    </nav>
 
-    <!-- Dashboard Principal (Issues #17 e #18) -->
-    <main id="view-dashboard" class="dashboard-main" hidden>
-      <div id="dash-feedback" class="feedback-banner" role="status" hidden>
-        <span id="dash-feedback-text"></span>
-        <button id="dash-feedback-close" type="button" class="btn btn-sm" aria-label="Fechar aviso">✕</button>
+    <div id="conteudo" class="content-area" tabindex="-1">
+      <div class="feedback-slot">
+        <div id="dash-feedback" class="feedback-banner" hidden>
+          <span class="feedback-spinner" aria-hidden="true"></span>
+          <span id="dash-feedback-text"></span>
+          <button id="dash-feedback-close" type="button" class="btn btn-sm feedback-close" aria-label="Fechar aviso">✕</button>
+        </div>
       </div>
 
-      <div class="dash-header">
-        <div>
-          <p class="eyebrow">PAINEL DE DOCUMENTOS</p>
-          <h1>Meus PDFs e Resumos</h1>
-          <p class="dash-subtitle">Envie documentos PDF e gere resumos individuais ou integrados.</p>
+      <!-- Carregamento inicial -->
+      <section id="view-boot" class="state-card" role="status">
+        <p class="dash-subtitle">Carregando...</p>
+      </section>
+
+      <!-- Servidor indisponível (erro diferente de 401 ao consultar a sessão) -->
+      <section id="view-unavailable" class="state-card" hidden>
+        <p class="eyebrow">SEM CONEXÃO</p>
+        <h1 class="state-title" id="unavailable-title" tabindex="-1">Não foi possível carregar</h1>
+        <p class="dash-subtitle" id="unavailable-text"></p>
+        <button class="btn btn-primary" id="btn-retry" type="button">Tentar novamente</button>
+      </section>
+
+      <!-- Login (ponto de encaixe da tela de autenticação da #16) -->
+      <section id="view-auth" class="auth-fallback" hidden>
+        <p class="eyebrow">ACESSO</p>
+        <h1 class="state-title">Entrar na conta</h1>
+        <p class="dash-subtitle auth-subtitle">
+          Faça login com seu username ou e-mail para gerenciar PDFs e resumos.
+        </p>
+        <div id="quick-login-error" class="feedback-banner is-error" role="alert" hidden></div>
+        <form id="quick-login-form">
+          <div class="field-group">
+            <label for="quick-login-user">Username ou e-mail</label>
+            <input id="quick-login-user" type="text" required autocomplete="username">
+          </div>
+          <div class="field-group">
+            <label for="quick-login-pass">Senha</label>
+            <input id="quick-login-pass" type="password" required autocomplete="current-password">
+          </div>
+          <button class="btn btn-primary btn-block" type="submit">Entrar</button>
+        </form>
+        <p class="dash-subtitle auth-footnote">
+          Ainda não tem conta? Crie uma em <a class="nav-link" href="/docs#/Autentica%C3%A7%C3%A3o/registrar_auth_registro_post" target="_blank" rel="noopener">/docs</a>.
+        </p>
+      </section>
+
+      <!-- Painel principal: Arquivos (#17) e Resumos (#18) -->
+      <main id="view-dashboard" class="dashboard-main" hidden>
+        <div class="dash-header">
+          <div>
+            <p class="eyebrow">PAINEL DE DOCUMENTOS</p>
+            <h1 id="dash-title" tabindex="-1">Meus PDFs e Resumos</h1>
+            <p class="dash-subtitle">Envie documentos PDF e gere resumos individuais ou integrados.</p>
+            <button class="btn btn-primary dash-upload-shortcut" id="btn-upload-shortcut" type="button">Enviar PDF</button>
+          </div>
+
+          <aside class="quota-card" aria-label="Uso da cota de armazenamento">
+            <div class="quota-top">
+              <span>Armazenamento</span>
+              <span id="quota-text">0 B de 500 MB (0%)</span>
+            </div>
+            <div class="quota-bar" id="quota-bar" role="progressbar" aria-label="Cota usada" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div class="quota-fill" id="quota-fill"></div>
+            </div>
+          </aside>
         </div>
 
-        <aside class="quota-card" aria-label="Uso da cota de armazenamento">
-          <div class="quota-top">
-            <span>Armazenamento</span>
-            <span id="quota-text">0 B de 500 MB (0%)</span>
-          </div>
-          <div class="quota-bar">
-            <div class="quota-fill" id="quota-fill"></div>
-          </div>
-        </aside>
-      </div>
-
-      <div class="dash-grid">
-        <!-- Coluna 1: Arquivos PDF (#17) -->
-        <section class="panel-card" aria-labelledby="heading-files">
-          <div class="panel-header">
-            <h2 id="heading-files">Documentos PDF</h2>
-            <span class="panel-meta" id="files-total-meta">0 arquivos</span>
-          </div>
-
-          <input id="pdf-file-input" type="file" accept="application/pdf,.pdf" hidden>
-          <div class="upload-dropzone" id="upload-dropzone" role="button" tabindex="0">
-            <strong id="upload-status-text">Clique para escolher um PDF ou arraste aqui (até 50 MB)</strong>
-            <span>Apenas arquivos PDF válidos são aceitos na sua cota de 500 MB</span>
-          </div>
-
-          <div class="selection-bar" id="selection-bar" hidden>
-            <span id="selection-count"></span>
-            <div class="selection-actions">
-              <button class="btn btn-secondary btn-sm" id="btn-clear-selection" type="button">Limpar</button>
-              <button class="btn btn-primary btn-sm" id="btn-generate-integrated" type="button">Gerar resumo integrado</button>
+        <div class="dash-grid" id="dash-grid">
+          <!-- Coluna 1: Arquivos PDF (#17) -->
+          <section class="panel-card" aria-labelledby="heading-files">
+            <div class="panel-header">
+              <h2 id="heading-files" tabindex="-1">Documentos PDF</h2>
+              <span class="panel-meta" id="files-total-meta">0 arquivos</span>
             </div>
-          </div>
 
-          <ul class="item-list" id="files-list"></ul>
-
-          <div class="pagination-bar">
-            <span id="files-page-info">Página 1 de 1</span>
-            <div class="pagination-buttons">
-              <button class="btn btn-secondary btn-sm" id="files-prev" type="button" disabled>Anterior</button>
-              <button class="btn btn-secondary btn-sm" id="files-next" type="button" disabled>Próxima</button>
+            <input id="pdf-file-input" type="file" accept="application/pdf,.pdf" hidden>
+            <div class="upload-dropzone" id="upload-dropzone" role="button" tabindex="0" aria-describedby="upload-hint">
+              <strong id="upload-status-text">Clique para escolher um PDF ou arraste aqui (até 50 MB)</strong>
+              <span id="upload-hint">Apenas arquivos PDF válidos são aceitos na sua cota de 500 MB</span>
             </div>
+
+            <div class="selection-bar" id="selection-bar" hidden>
+              <span id="selection-count" aria-live="polite"></span>
+              <div class="selection-actions">
+                <button class="btn btn-secondary btn-sm" id="btn-clear-selection" type="button">Limpar</button>
+                <button class="btn btn-primary btn-sm" id="btn-generate-selection" type="button">Gerar resumo</button>
+              </div>
+            </div>
+
+            <ul class="item-list" id="files-list"></ul>
+
+            <div class="pagination-bar">
+              <span id="files-page-info">Página 1 de 1</span>
+              <div class="pagination-buttons">
+                <button class="btn btn-secondary btn-sm" id="files-prev" type="button" disabled>Anterior</button>
+                <button class="btn btn-secondary btn-sm" id="files-next" type="button" disabled>Próxima</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- Coluna 2: Resumos (#18) -->
+          <section class="panel-card" aria-labelledby="heading-summaries">
+            <div class="panel-header">
+              <h2 id="heading-summaries" tabindex="-1">Resumos Gerados</h2>
+              <span class="panel-meta" id="summaries-total-meta">0 resumos</span>
+            </div>
+
+            <div class="filter-chip" id="summaries-filter-chip" hidden>
+              <span id="summaries-filter-label"></span>
+              <button id="btn-clear-filter" type="button" title="Remover filtro" aria-label="Remover filtro">✕</button>
+            </div>
+
+            <ul class="item-list" id="summaries-list"></ul>
+
+            <div class="pagination-bar">
+              <span id="summaries-page-info">Página 1 de 1</span>
+              <div class="pagination-buttons">
+                <button class="btn btn-secondary btn-sm" id="summaries-prev" type="button" disabled>Anterior</button>
+                <button class="btn btn-secondary btn-sm" id="summaries-next" type="button" disabled>Próxima</button>
+              </div>
+            </div>
+          </section>
+        </div>
+      </main>
+
+      <!-- Página de visualização do resumo (#18), dados de GET /resumos/{id} -->
+      <main id="view-summary" class="dashboard-main summary-main" hidden>
+        <a class="back-link" href="#/resumos">← Voltar aos resumos</a>
+
+        <div id="summary-loading" class="state-card" role="status">
+          <p class="dash-subtitle">Carregando resumo...</p>
+        </div>
+
+        <div id="summary-error" class="state-card" hidden>
+          <p class="eyebrow">RESUMO</p>
+          <h1 class="state-title" id="summary-error-title" tabindex="-1">Não foi possível abrir</h1>
+          <p class="dash-subtitle" id="summary-error-text"></p>
+          <a class="btn btn-secondary" href="#/resumos">Ver todos os resumos</a>
+        </div>
+
+        <article id="summary-article" class="summary-page" aria-labelledby="summary-title" hidden>
+          <header class="summary-page-header">
+            <div>
+              <p class="eyebrow" id="summary-kind">RESUMO</p>
+              <h1 id="summary-title" tabindex="-1">Resumo</h1>
+              <p class="dash-subtitle" id="summary-date"></p>
+            </div>
+            <div class="summary-actions">
+              <button class="btn btn-primary" id="summary-download-btn" type="button">Baixar PDF</button>
+              <button class="btn btn-secondary" id="summary-copy-btn" type="button">Copiar Markdown</button>
+              <button class="btn btn-danger" id="summary-delete-btn" type="button">Excluir</button>
+            </div>
+          </header>
+
+          <div id="summary-partial" class="feedback-banner is-warning" role="note" hidden>
+            <span><strong>Resumo parcial.</strong> O documento era longo e só o trecho inicial dele foi resumido.</span>
           </div>
+
+          <section class="panel-card summary-origins" aria-labelledby="summary-origins-heading">
+            <h2 id="summary-origins-heading">PDFs de origem</h2>
+            <ol class="origins-list" id="summary-origins"></ol>
+          </section>
+
+          <div class="panel-card markdown-content summary-body" id="summary-body"></div>
+        </article>
+      </main>
+
+      <!-- Perfil (#18: menu; a edição do perfil é da #16) -->
+      <main id="view-profile" class="dashboard-main profile-main" hidden>
+        <p class="eyebrow">PERFIL</p>
+        <h1 id="profile-title" tabindex="-1">Meu perfil</h1>
+        <section class="panel-card profile-card" aria-labelledby="profile-title">
+          <span class="profile-avatar" id="profile-avatar" aria-hidden="true">?</span>
+          <dl class="profile-data">
+            <div><dt>Nome completo</dt><dd id="profile-name"></dd></div>
+            <div><dt>Username</dt><dd id="profile-username"></dd></div>
+            <div><dt>E-mail</dt><dd id="profile-email"></dd></div>
+            <div><dt>Descrição</dt><dd id="profile-description"></dd></div>
+            <div><dt>Conta criada em</dt><dd id="profile-created"></dd></div>
+          </dl>
         </section>
-
-        <!-- Coluna 2: Resumos (#18) -->
-        <section class="panel-card" aria-labelledby="heading-summaries">
-          <div class="panel-header">
-            <h2 id="heading-summaries">Resumos Gerados</h2>
-            <span class="panel-meta" id="summaries-total-meta">0 resumos</span>
-          </div>
-
-          <div class="filter-chip" id="summaries-filter-chip" hidden>
-            <span id="summaries-filter-label"></span>
-            <button id="btn-clear-filter" type="button" title="Remover filtro" aria-label="Remover filtro">✕</button>
-          </div>
-
-          <ul class="item-list" id="summaries-list"></ul>
-
-          <div class="pagination-bar">
-            <span id="summaries-page-info">Página 1 de 1</span>
-            <div class="pagination-buttons">
-              <button class="btn btn-secondary btn-sm" id="summaries-prev" type="button" disabled>Anterior</button>
-              <button class="btn btn-secondary btn-sm" id="summaries-next" type="button" disabled>Próxima</button>
-            </div>
-          </div>
-        </section>
-      </div>
-    </main>
-  </div>
-
-  <!-- Modal de leitura detalhada do resumo (#18) -->
-  <div class="modal-backdrop" id="summary-modal" role="dialog" aria-modal="true" aria-labelledby="modal-summary-title" hidden>
-    <div class="modal-card">
-      <div class="modal-header">
-        <div>
-          <h3 id="modal-summary-title">Resumo</h3>
-          <div class="modal-origins" id="modal-summary-origins"></div>
-        </div>
-        <button class="btn btn-secondary btn-sm" id="modal-close-btn" type="button" aria-label="Fechar">Fechar</button>
-      </div>
-      <div class="modal-body markdown-content" id="modal-summary-body"></div>
-      <div class="modal-footer">
-        <span class="panel-meta" id="modal-summary-date"></span>
-        <div class="item-actions">
-          <button class="btn btn-secondary btn-sm" id="modal-copy-btn" type="button">Copiar Markdown</button>
-          <button class="btn btn-danger btn-sm" id="modal-delete-btn" type="button">Excluir resumo</button>
-        </div>
-      </div>
+      </main>
     </div>
   </div>
 </body>
