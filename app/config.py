@@ -39,6 +39,13 @@ class Config(BaseSettings):
     # isolados de 15,7 e 19,5 s); com 400 mil, de 24 a 47 s, acima da meta de menos de 30 s por
     # resumo (seção 7 do enunciado). Detalhes no README, seção 7, "Tempo de resposta".
     resumo_max_caracteres: int = 200_000
+    # Teto de extração para documentos longos via Map-Reduce paralelo; acima disso (ou se
+    # RESUMO_MAP_REDUCE_ATIVO=false), a aplicação usa a janela estrutural (início + seções + fim)
+    # dentro de `resumo_max_caracteres`.
+    resumo_max_caracteres_extracao: int = 600_000
+    resumo_bloco_caracteres: int = Field(150_000, ge=1)
+    resumo_max_blocos: int = Field(4, ge=1)
+    resumo_map_reduce_ativo: bool = True
     # Tempo máximo de extração, conferido entre as páginas; o que já foi lido é resumido
     resumo_extracao_max_segundos: float = 30
     # Extrações de PDF ao mesmo tempo; as demais esperam na fila, por no máximo
@@ -51,8 +58,10 @@ class Config(BaseSettings):
     gemini_api_key: str = ""
     llm_modelo: str = "gemini-3.1-flash-lite"
     llm_timeout_segundos: float = 90
-    # Tentativas por resumo quando o Gemini falha temporariamente (429, 500, 503...); 1 desliga
+    # Tentativas por resumo quando o Gemini falha temporariamente (408, 500, 502, 503, 504); 1 desliga
     llm_tentativas: int = Field(3, ge=1)
+    # Limite global de chamadas simultâneas ao Gemini (evita rajadas 429 no Map-Reduce paralelo)
+    llm_chamadas_simultaneas: int = Field(4, ge=1)
     # Tokens de "raciocínio" do Gemini: 0 desliga (menor latência), -1 automático
     llm_orcamento_raciocinio: int = 0
 
@@ -61,6 +70,8 @@ class Config(BaseSettings):
         # Cada PDF de uma seleção precisa de pelo menos um caractere do limite
         if self.resumo_max_caracteres < self.resumo_max_arquivos:
             raise ValueError("RESUMO_MAX_CARACTERES deve ser maior ou igual a RESUMO_MAX_ARQUIVOS")
+        if self.resumo_max_caracteres_extracao < self.resumo_max_caracteres:
+            raise ValueError("RESUMO_MAX_CARACTERES_EXTRACAO deve ser maior ou igual a RESUMO_MAX_CARACTERES")
         return self
 
 

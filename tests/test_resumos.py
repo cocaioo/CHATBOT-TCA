@@ -128,6 +128,7 @@ async def test_prompt_trata_documento_como_dado(cliente):
 
 async def test_documento_longo_e_truncado_pelo_inicio(cliente, monkeypatch):
     monkeypatch.setattr(config, "resumo_max_caracteres", 20)
+    monkeypatch.setattr(config, "resumo_map_reduce_ativo", False)
     await logar(cliente)
     llm = LLMControlado()
     app.state.llm = llm
@@ -176,7 +177,7 @@ def test_falta_de_memoria_nao_vira_pdf_corrompido(monkeypatch):
     def sem_memoria(*_):
         raise MemoryError
 
-    monkeypatch.setattr(rotas_resumos, "PdfReader", sem_memoria)
+    monkeypatch.setattr(rotas_resumos, "_abrir_pdf", sem_memoria)
     with pytest.raises(MemoryError):
         extrair_texto(pdf_com_texto("um"))
 
@@ -488,6 +489,7 @@ async def test_integrado_com_pdf_sem_texto_indica_qual_arquivo(cliente):
 
 async def test_integrado_divide_o_limite_de_caracteres(cliente, monkeypatch):
     monkeypatch.setattr(config, "resumo_max_caracteres", 20)
+    monkeypatch.setattr(config, "resumo_map_reduce_ativo", False)
     await logar(cliente)
     llm = LLMControlado()
     app.state.llm = llm
@@ -590,6 +592,7 @@ async def test_fila_cheia_por_muito_tempo_responde_503(cliente, monkeypatch):
 
 async def test_pdfs_sao_lidos_do_menor_para_o_maior(cliente, monkeypatch):
     monkeypatch.setattr(config, "resumo_max_caracteres", 20)
+    monkeypatch.setattr(config, "resumo_map_reduce_ativo", False)
     await logar(cliente)
     chamadas = []
     original = rotas_resumos.extrair_texto
@@ -828,6 +831,7 @@ async def test_pdf_usa_fuso_de_brasilia_no_nome_e_no_cabecalho(cliente):
 
 async def test_pdf_de_resumo_parcial_traz_o_aviso(cliente, monkeypatch):
     monkeypatch.setattr(config, "resumo_max_caracteres", 20)
+    monkeypatch.setattr(config, "resumo_map_reduce_ativo", False)
     await logar(cliente)
     arquivo_id = await enviar_pdf(cliente, "Primeira pagina", "Segunda pagina longa")
     resumo = (await resumir(cliente, arquivo_id)).json()

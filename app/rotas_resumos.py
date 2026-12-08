@@ -1,36 +1,50 @@
 """Resumo de um PDF (RF-004) e resumo integrado de vários PDFs (RF-005).
 
-O texto de cada PDF é extraído com `pypdf` numa thread, com limite de páginas, de caracteres e
-de tempo e poucas extrações ao mesmo tempo, para proteger a memória da t3.micro. Os PDFs de uma
-seleção são lidos um de cada vez, e os limites de caracteres e de tempo valem para a seleção
-inteira. Cada PDF é lido do disco com a linha travada e extraído já sem a trava: um PDF lento
-não segura a exclusão. A chamada ao modelo acontece sem transação aberta: ela pode levar até
-`LLM_TIMEOUT_SEGUNDOS`, e segurar uma conexão (e a trava do PDF) nesse tempo bloquearia
-exclusões e esgotaria o pool.
+O texto de cada PDF é extraído com `pypdfium2` (PDFium em C++) numa thread, com limite de páginas,
+de caracteres e de tempo e poucas extrações ao mesmo tempo, para proteger a memória da t3.micro.
+Os PDFs de uma seleção são lidos um de cada vez, e os limites de caracteres e de tempo valem para
+a seleção inteira. Cada PDF é lido do disco com a linha travada e extraído já sem a trava: um PDF
+lento não segura a exclusão. A chamada ao modelo acontece sem transação aberta: ela pode levar até
+`LLM_TIMEOUT_SEGUNDOS`, e segurar uma conexão (e a trava do PDF) nesse tempo bloquearia exclusões
+e esgotaria o pool.
+
+Documentos longos seguem uma estratégia híbrida em 3 faixas (tanto no resumo simples quanto no
+integrado): chamada direta até `RESUMO_MAX_CARACTERES`, Map-Reduce paralelo até
+`RESUMO_MAX_CARACTERES_EXTRACAO` (em até `RESUMO_MAX_BLOCOS`) e Janela Estrutural (início +
+seções-chave + final) acima disso ou como fallback em caso de cota/fila da LLM.
 
 O resumo guarda uma cópia do nome de cada PDF de origem e sobrevive à exclusão dos PDFs.
 """
 
-import io
 import logging
-import re
+import threading
 import time
 import uuid
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 import anyio
 import anyio.to_thread
+import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_c
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from pypdf import PasswordType, PdfReader
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .analise_pdf import Analise, analisar, palavras_do_resumo, texto_legivel
 from .auth import liberar_conexao, obter_usuario_atual
 from .config import config
 from .db import obter_db
-from .analise_pdf import Analise, analisar, palavras_do_resumo, texto_legivel
+from .estrategia_resumo import (
+    FallbackJanela,
+    SEPARADOR_PAGINAS,
+    empacotar_blocos,
+    executar_map_reduce,
+    montar_janela_estrutural,
+    preparar_analises,
+    sem_delimitador as _sem_delimitador,
+)
 from .llm import ClienteLLM, Mensagens
 from .models import Arquivo, Resumo, ResumoArquivo, Usuario
 from .pdf_resumo import gerar_pdf, no_fuso
@@ -40,16 +54,17 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/resumos", tags=["Resumos"])
 
 RESUMOS_POR_PAGINA = 10
-SEPARADOR_PAGINAS = "\n\n"
 # Resumo integrado: o tamanho pedido ao modelo cresce com o número de documentos, até um teto
 PALAVRAS_POR_DOCUMENTO_EXTRA = 150
 MAX_PALAVRAS_INTEGRADO = 1500
 # Tempo mínimo de extração de cada PDF de uma seleção, mesmo que os anteriores tenham usado
 # todo o tempo: no pior caso, a extração passa do limite em até 2 s por PDF
 PISO_SEGUNDOS_POR_PDF = 2.0
-# Marcações que delimitam o documento no prompt; removidas do texto para ele não "fechar" o bloco
-_DELIMITADOR = re.compile(r"<\s*/?\s*documento\s*>", re.IGNORECASE)
+# Limite de páginas lidas na cauda de um PDF gigante para alimentar a Janela Estrutural
+MAX_PAGINAS_CAUDA = 50
 _limitador_extracao = anyio.CapacityLimiter(config.extracao_pdf_simultaneas)
+# PDFium (C++) não é thread-safe: a trava serializa o acesso à biblioteca dentro do processo
+_trava_pdfium = threading.Lock()
 # Poucos PDFs de resumo montados ao mesmo tempo, para não disputar a CPU com o resto da API
 _limitador_pdf = anyio.CapacityLimiter(2)
 
@@ -134,6 +149,9 @@ class TextoExtraido(BaseModel):
     texto: str
     truncado: bool
     paginas: int = 0  # total de páginas do PDF, inclusive as não lidas
+    paginas_texto: list[tuple[int, str]] = Field(default_factory=list)
+    paginas_finais: list[tuple[int, str]] = Field(default_factory=list)
+    modo_corte: Literal["nenhum", "inicio", "janela"] = "nenhum"
 
 
 class PDFIlegivel(Exception):
@@ -144,51 +162,104 @@ def _erro_resumo_inexistente() -> HTTPException:
     return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resumo não encontrado.")
 
 
+def _abrir_pdf(conteudo: bytes) -> pdfium.PdfDocument:
+    return pdfium.PdfDocument(conteudo)
+
+
+def _texto_da_pagina(doc: pdfium.PdfDocument, indice: int) -> str:
+    pagina = doc[indice]
+    try:
+        texto_pag = pagina.get_textpage()
+        try:
+            bruto = texto_pag.get_text_bounded() or ""
+        finally:
+            texto_pag.close()
+    finally:
+        pagina.close()
+    return bruto.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
 def extrair_texto(
     conteudo: bytes, max_caracteres: int | None = None, max_segundos: float | None = None
 ) -> TextoExtraido:
     """Extrai o texto das primeiras páginas até o limite de caracteres. Síncrona: rode numa thread.
     Sem limites informados, usa os da configuração.
 
-    O limite de tempo é conferido entre uma página e outra: interrompe documentos com muitas
-    páginas lentas, mas não uma única página que trave o `pypdf`."""
+    Usa `pypdfium2` (PDFium em C++), protegido por trava de thread. Quando o PDF estoura o limite
+    antes do fim real, também lê uma cauda das últimas páginas para alimentar a Janela Estrutural.
+    """
     if max_segundos is None:
         max_segundos = config.resumo_extracao_max_segundos
+    limite_chars = config.resumo_max_caracteres if max_caracteres is None else max_caracteres
     prazo = time.monotonic() + max_segundos
     esgotou_tempo = False
+    paginas_texto: list[tuple[int, str]] = []
+    paginas_finais: list[tuple[int, str]] = []
+    partes: list[str] = []
     try:
-        # O `with` fecha o fluxo na saída e solta a cópia do PDF na hora. Sem ele, a cópia só
-        # seria liberada pelo coletor de ciclos (os objetos do pypdf apontam de volta para o
-        # leitor), e cada PDF de uma seleção ficaria na memória até o fim da requisição.
-        with io.BytesIO(conteudo) as fluxo:
-            leitor = PdfReader(fluxo)
-            if leitor.is_encrypted and leitor.decrypt("") == PasswordType.NOT_DECRYPTED:
-                raise PDFIlegivel("O PDF está protegido por senha.")
-            partes: list[str] = []
-            paginas = len(leitor.pages)
-            restante = config.resumo_max_caracteres if max_caracteres is None else max_caracteres
-            truncado = len(leitor.pages) > config.resumo_max_paginas
-            for pagina in leitor.pages[: config.resumo_max_paginas]:
-                if time.monotonic() > prazo:
-                    truncado = esgotou_tempo = True
-                    break
-                texto = (pagina.extract_text() or "").strip()
-                if not texto:
-                    continue
-                separador = len(SEPARADOR_PAGINAS) if partes else 0
-                if restante - separador <= 0:
-                    truncado = True
-                    break
-                restante -= separador
-                if len(texto) > restante:
-                    partes.append(texto[:restante])
-                    truncado = True
-                    break
-                partes.append(texto)
-                restante -= len(texto)
+        with _trava_pdfium:
+            doc = _abrir_pdf(conteudo)
+            try:
+                paginas = len(doc)
+                restante = limite_chars
+                limite_paginas = min(paginas, config.resumo_max_paginas)
+                truncado = paginas > config.resumo_max_paginas
+                ultima_lida = -1
+                for idx in range(limite_paginas):
+                    if time.monotonic() > prazo:
+                        truncado = esgotou_tempo = True
+                        break
+                    texto_pag = _texto_da_pagina(doc, idx)
+                    ultima_lida = idx
+                    if not texto_pag:
+                        continue
+                    separador = len(SEPARADOR_PAGINAS) if partes else 0
+                    if restante - separador <= 0:
+                        truncado = True
+                        break
+                    restante -= separador
+                    if len(texto_pag) > restante:
+                        trecho = texto_pag[:restante]
+                        partes.append(trecho)
+                        paginas_texto.append((idx + 1, trecho))
+                        truncado = True
+                        break
+                    partes.append(texto_pag)
+                    paginas_texto.append((idx + 1, texto_pag))
+                    restante -= len(texto_pag)
+
+                # Se houve corte antes do fim real, lê a cauda das últimas páginas para a Janela Estrutural
+                if truncado and not esgotou_tempo and limite_chars >= 200 and ultima_lida < paginas - 1:
+                    restante_cauda = min(int(config.resumo_max_caracteres * 0.45), limite_chars)
+                    lidas_cauda = 0
+                    max_pags_cauda = min(MAX_PAGINAS_CAUDA, config.resumo_max_paginas)
+                    for idx in range(paginas - 1, ultima_lida, -1):
+                        if lidas_cauda >= max_pags_cauda or restante_cauda <= 0 or time.monotonic() > prazo:
+                            break
+                        texto_pag = _texto_da_pagina(doc, idx)
+                        lidas_cauda += 1
+                        if not texto_pag:
+                            continue
+                        sep = len(SEPARADOR_PAGINAS) if paginas_finais else 0
+                        if restante_cauda - sep <= 0:
+                            break
+                        restante_cauda -= sep
+                        if len(texto_pag) > restante_cauda:
+                            paginas_finais.append((idx + 1, texto_pag[-restante_cauda:].lstrip()))
+                            break
+                        paginas_finais.append((idx + 1, texto_pag))
+                        restante_cauda -= len(texto_pag)
+                    paginas_finais.reverse()
+            finally:
+                doc.close()
     except (PDFIlegivel, MemoryError):
         raise  # falta de memória é problema do servidor, não do arquivo
-    except Exception as erro:  # pypdf levanta tipos variados para arquivos malformados
+    except pdfium.PdfiumError as erro:
+        if getattr(erro, "err_code", None) == pdfium_c.FPDF_ERR_PASSWORD:
+            raise PDFIlegivel("O PDF está protegido por senha.") from None
+        logger.info("Falha ao extrair texto de um PDF: %r", erro)
+        raise PDFIlegivel("Não foi possível ler o PDF: o arquivo parece estar corrompido.") from None
+    except Exception as erro:
         logger.info("Falha ao extrair texto de um PDF: %r", erro)
         raise PDFIlegivel("Não foi possível ler o PDF: o arquivo parece estar corrompido.") from None
     texto = SEPARADOR_PAGINAS.join(partes)
@@ -205,33 +276,44 @@ def extrair_texto(
             "(comum em diários oficiais) ou é um documento digitalizado. Tente outra versão do "
             "arquivo, por exemplo salva novamente como PDF ou com reconhecimento de texto (OCR)."
         )
-    return TextoExtraido(texto=texto, truncado=truncado, paginas=paginas)
-
-
-def _sem_delimitador(texto: str) -> str:
-    """Remove as marcações até não sobrar nenhuma: `<docu<documento>mento>` vira `<documento>`
-    depois de uma única passada."""
-    while (limpo := _DELIMITADOR.sub("", texto)) != texto:
-        texto = limpo
-    return texto
+    return TextoExtraido(
+        texto=texto,
+        truncado=truncado,
+        paginas=paginas,
+        paginas_texto=paginas_texto,
+        paginas_finais=paginas_finais,
+        modo_corte="inicio" if truncado else "nenhum",
+    )
 
 
 def _prompt(documentos: list[tuple[str, TextoExtraido]]) -> Mensagens:
     """Um PDF: resumo simples. Vários: resumo integrado, com número e nome de cada um no seu
     bloco (nomes podem se repetir) e o aviso de truncamento no bloco do documento cortado."""
-    limpos = [(_sem_delimitador(nome), _sem_delimitador(e.texto), e.truncado) for nome, e in documentos]
+    limpos = [
+        (_sem_delimitador(nome), _sem_delimitador(e.texto), e.truncado, e.modo_corte)
+        for nome, e in documentos
+    ]
     analises = [
-        analisar(texto, e.paginas, truncado=truncado)
-        for (_, texto, truncado), (_, e) in zip(limpos, documentos)
+        analisar(texto, e.paginas, truncado=truncado, modo_corte=modo_corte)
+        for (_, texto, truncado, modo_corte), (_, e) in zip(limpos, documentos)
     ]
     if len(documentos) == 1:
-        (nome, texto, truncado), = limpos
-        aviso = (
-            "\n\n(O documento é longo: abaixo está só o início do texto, cortado antes do fim. "
-            "Avise no resumo que a leitura é parcial e resuma apenas o que foi enviado, sem "
-            "supor o desfecho ou a decisão final ausente.)"
-            if truncado else ""
-        )
+        (nome, texto, truncado, modo_corte), = limpos
+        if truncado and modo_corte == "janela":
+            aviso = (
+                "\n\n(O documento é muito longo: abaixo estão o início, trechos de seções "
+                "intermediárias e o final, com páginas do meio omitidas. Avise logo na abertura "
+                "que o resumo é parcial e resuma apenas o que aparece nos trechos enviados, sem "
+                "supor detalhes das páginas omitidas.)"
+            )
+        elif truncado:
+            aviso = (
+                "\n\n(O documento é longo: abaixo está só o início do texto, cortado antes do fim. "
+                "Avise no resumo que a leitura é parcial e resuma apenas o que foi enviado, sem "
+                "supor o desfecho ou a decisão final ausente.)"
+            )
+        else:
+            aviso = ""
         return [
             {"role": "system", "content": PROMPT_RESUMO},
             {"role": "user", "content": (
@@ -240,11 +322,17 @@ def _prompt(documentos: list[tuple[str, TextoExtraido]]) -> Mensagens:
             )},
         ]
 
+    def _rotulo_truncamento(truncado: bool, modo_corte: str) -> str:
+        if not truncado:
+            return ""
+        if modo_corte == "janela":
+            return " — documento longo: início, seções-chave e final (páginas intermediárias omitidas)"
+        return " — documento longo: abaixo está só o início do texto"
+
     blocos = "\n\n".join(
-        f"<documento>\nDocumento {i} ({nome})"
-        + (" — documento longo: abaixo está só o início do texto" if truncado else "")
-        + f"\n{_bloco_analise(analise)}\n\n{texto}\n</documento>"
-        for i, ((nome, texto, truncado), analise) in enumerate(zip(limpos, analises), start=1)
+        f"<documento>\nDocumento {i} ({nome}){_rotulo_truncamento(truncado, modo_corte)}"
+        f"\n{_bloco_analise(analise)}\n\n{texto}\n</documento>"
+        for i, ((nome, texto, truncado, modo_corte), analise) in enumerate(zip(limpos, analises), start=1)
     )
     return [
         {"role": "system", "content": PROMPT_INTEGRADO},
@@ -268,24 +356,34 @@ def _orientacao(analises: list[Analise]) -> str:
         extra = PALAVRAS_POR_DOCUMENTO_EXTRA * (len(analises) - 1)
         maximo = min(maximo + extra, MAX_PALAVRAS_INTEGRADO)
         minimo = min(minimo + extra, maximo - largura)
-    algum_truncado = any(a.truncado for a in analises)
-    cobertura = (
-        "cobrindo todo o trecho enviado (como o texto foi cortado no limite, deixe explícito que "
-        "o resumo é parcial e não afirme nem deduza o resultado ou partes finais que não constam "
-        "no trecho)"
-        if algum_truncado
-        else "cobrindo o documento do início ao fim, e não só a primeira parte"
-    )
+    truncadas = [a for a in analises if a.truncado]
+    algum_truncado = bool(truncadas)
+    so_janela = algum_truncado and all(a.modo_corte == "janela" for a in truncadas)
+    if so_janela:
+        cobertura = (
+            "cobrindo todos os trechos enviados — início, seções-chave e final (como páginas "
+            "intermediárias foram omitidas no limite, deixe explícito que o resumo é parcial e "
+            "não invente detalhes dos trechos omitidos)"
+        )
+        ressalva = " (somente o que aparecer nos trechos enviados, sem supor detalhes das páginas omitidas)"
+    elif algum_truncado:
+        cobertura = (
+            "cobrindo todo o trecho enviado (como o texto foi cortado no limite, deixe explícito que "
+            "o resumo é parcial e não afirme nem deduza o resultado ou partes finais que não constam "
+            "no trecho)"
+        )
+        ressalva = (
+            " (somente o que aparecer no trecho enviado; se o dispositivo ou a decisão final ficou "
+            "fora do corte, diga apenas que não consta na parte recebida, sem supor o resultado)"
+        )
+    else:
+        cobertura = "cobrindo o documento do início ao fim, e não só a primeira parte"
+        ressalva = ""
     linhas = [
         f"Escreva um resumo de {minimo} a {maximo} palavras, proporcional à extensão do material, "
         f"{cobertura}. A análise prévia no "
         "início de cada documento indica o tipo provável, o tamanho e as seções encontradas."
     ]
-    ressalva = (
-        " (somente o que aparecer no trecho enviado; se o dispositivo ou a decisão final ficou "
-        "fora do corte, diga apenas que não consta na parte recebida, sem supor o resultado)"
-        if algum_truncado else ""
-    )
     tipos = {a.tipo: a.orientacao for a in analises if a.orientacao}
     for tipo, orientacao in tipos.items():
         linhas.append(f"Em {tipo}, traga: {orientacao}{ressalva}.")
@@ -320,19 +418,102 @@ def _do_usuario(usuario: Usuario):
     return Resumo.usuario_id == usuario.id
 
 
+def _cotas_caracteres(tamanhos: list[int], limite: int) -> list[int]:
+    """Divide `limite` entre as demandas sem depender da ordem: os curtos entram inteiros e o
+    restante é repartido igualmente entre os longos."""
+    cotas = [0] * len(tamanhos)
+    disponivel = limite
+    por_tamanho = sorted(range(len(tamanhos)), key=lambda i: tamanhos[i])
+    for k, i in enumerate(por_tamanho):
+        cotas[i] = min(tamanhos[i], disponivel // (len(tamanhos) - k))
+        disponivel -= cotas[i]
+    return cotas
+
+
 def _repartir_caracteres(extraidos: list[TextoExtraido], limite: int) -> list[TextoExtraido]:
     """Divide o limite de caracteres entre os PDFs sem depender da ordem da seleção: os textos
     curtos entram inteiros, e o que eles não usam é dividido igualmente entre os longos."""
-    cotas = [0] * len(extraidos)
-    disponivel = limite
-    por_tamanho = sorted(range(len(extraidos)), key=lambda i: len(extraidos[i].texto))
-    for k, i in enumerate(por_tamanho):
-        cotas[i] = min(len(extraidos[i].texto), disponivel // (len(extraidos) - k))
-        disponivel -= cotas[i]
+    cotas = _cotas_caracteres([len(e.texto) for e in extraidos], limite)
     return [
         TextoExtraido(texto=e.texto[:cota], truncado=e.truncado or cota < len(e.texto), paginas=e.paginas)
         for e, cota in zip(extraidos, cotas)
     ]
+
+
+def _aplicar_janela(extraidos: list[TextoExtraido], limite: int) -> list[TextoExtraido]:
+    demandas = [limite if e.truncado else len(e.texto) for e in extraidos]
+    cotas = _cotas_caracteres(demandas, limite)
+    resultado: list[TextoExtraido] = []
+    for e, cota in zip(extraidos, cotas):
+        if e.truncado or len(e.texto) > cota:
+            resultado.append(montar_janela_estrutural(e, cota))
+        else:
+            resultado.append(e)
+    return resultado
+
+
+async def _gerar_conteudo(
+    llm: ClienteLLM, nomes: list[str], extraidos: list[TextoExtraido]
+) -> tuple[str, bool]:
+    """Escolhe entre chamada direta, Map-Reduce paralelo e Janela Estrutural."""
+    limite_chamada = config.resumo_max_caracteres
+    limite_extracao = (
+        max(limite_chamada, config.resumo_max_caracteres_extracao)
+        if config.resumo_map_reduce_ativo
+        else limite_chamada
+    )
+    total_chars = sum(len(e.texto) for e in extraidos)
+    estourou_extracao = any(e.truncado for e in extraidos) or total_chars > limite_extracao
+
+    # Faixa 1: cabe inteiro em uma única chamada ao modelo
+    if not estourou_extracao and total_chars <= limite_chamada:
+        conteudo = await _gerar_com_llm(llm, _prompt(list(zip(nomes, extraidos))))
+        return conteudo, False
+
+    # Faixa 2: Map-Reduce paralelo (simples ou integrado)
+    if config.resumo_map_reduce_ativo and not estourou_extracao:
+        documentos = list(zip(nomes, extraidos))
+        analises = preparar_analises(documentos)
+        tamanho_bloco = min(config.resumo_bloco_caracteres, limite_chamada)
+        blocos = empacotar_blocos(documentos, analises, tamanho_bloco, config.resumo_max_blocos)
+        if blocos is not None:
+            prompt_base = PROMPT_INTEGRADO if len(documentos) > 1 else PROMPT_RESUMO
+            try:
+                conteudo = await executar_map_reduce(
+                    llm,
+                    documentos,
+                    analises,
+                    blocos,
+                    prompt_sistema_base=prompt_base,
+                    orientacao_texto=_orientacao(analises),
+                    timeout_total=config.llm_timeout_segundos,
+                )
+            except FallbackJanela as motivo:
+                logger.warning("Map-Reduce degradado para janela estrutural: %s", motivo)
+            except TimeoutError:
+                logger.warning("O modelo não respondeu a tempo no Map-Reduce")
+                raise HTTPException(
+                    status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                    detail="O modelo demorou demais para responder. Tente novamente.",
+                ) from None
+            except Exception:
+                logger.exception("Falha do modelo ao gerar um resumo via Map-Reduce")
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Não foi possível gerar o resumo agora. Tente novamente.",
+                ) from None
+            else:
+                if not conteudo:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail="O modelo não devolveu um resumo. Tente novamente.",
+                    )
+                return conteudo, False
+
+    # Faixa 3: Janela Estrutural (ou corte simples se o limite for muito pequeno)
+    janelas = _aplicar_janela(extraidos, limite_chamada)
+    conteudo = await _gerar_com_llm(llm, _prompt(list(zip(nomes, janelas))))
+    return conteudo, any(e.truncado for e in janelas)
 
 
 async def _gerar_resumo(
@@ -346,7 +527,11 @@ async def _gerar_resumo(
     await liberar_conexao(db)
 
     total = len(arquivo_ids)
-    limite = config.resumo_max_caracteres
+    limite_extracao = (
+        max(config.resumo_max_caracteres, config.resumo_max_caracteres_extracao)
+        if config.resumo_map_reduce_ativo
+        else config.resumo_max_caracteres
+    )
     extraidos: list[TextoExtraido | None] = [None] * total
     # Do menor para o maior: o tempo que os PDFs pequenos não usam fica para os grandes, e o
     # resultado não depende da ordem da seleção (que só vale para o prompt e as origens).
@@ -373,15 +558,16 @@ async def _gerar_resumo(
             arquivo_id, nome = arquivo_ids[i], nomes[i]
             try:
                 # A trava de leitura impede que o PDF seja excluído enquanto é lido do disco. A
-                # extração roda depois, sem a trava e sem a conexão; o pypdf leria o arquivo
-                # inteiro de qualquer forma.
+                # extração roda depois, sem a trava e sem a conexão.
                 await obter_arquivos_do_usuario(db, [arquivo_id], usuario, travar_para_leitura=True)
                 try:
                     pdf = await (await localizar_pdf(arquivo_id)).read_bytes()
                 finally:
                     await db.commit()
                 segundos = max((prazo - time.monotonic()) / (total - k), piso)
-                extraido = await anyio.to_thread.run_sync(extrair_texto, pdf, limite - garantido, segundos)
+                extraido = await anyio.to_thread.run_sync(
+                    extrair_texto, pdf, limite_extracao - garantido, segundos
+                )
             except PDFIlegivel as erro:
                 detalhe = f"{nome}: {erro}" if total > 1 else str(erro)
                 raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=detalhe) from None
@@ -391,12 +577,13 @@ async def _gerar_resumo(
                 raise
             del pdf  # libera a memória antes do próximo PDF e da espera pelo modelo
             extraidos[i] = extraido
-            garantido += min(len(extraido.texto), limite // total)
+            garantido += min(len(extraido.texto), limite_extracao // total)
     finally:
         _limitador_extracao.release()
 
-    extraidos = _repartir_caracteres(extraidos, limite)
-    conteudo = await _gerar_com_llm(request.app.state.llm, _prompt(list(zip(nomes, extraidos))))
+    conteudo, entrada_truncada = await _gerar_conteudo(
+        request.app.state.llm, nomes, [e for e in extraidos if e is not None]
+    )
 
     # Um PDF pode ter sido excluído enquanto o modelo trabalhava: o resumo é guardado mesmo
     # assim, sem o vínculo. FOR KEY SHARE impede a exclusão entre esta conferência e o INSERT.
@@ -406,7 +593,7 @@ async def _gerar_resumo(
     resumo = Resumo(
         usuario_id=usuario.id,
         conteudo=conteudo,
-        entrada_truncada=any(e.truncado for e in extraidos),
+        entrada_truncada=entrada_truncada,
         origens=[
             ResumoArquivo(posicao=i, arquivo_id=arquivo_id if arquivo_id in existentes else None, nome=nome)
             for i, (arquivo_id, nome) in enumerate(zip(arquivo_ids, nomes))

@@ -166,6 +166,7 @@ class Analise:
     caracteres: int
     secoes: list[str]
     truncado: bool = False
+    modo_corte: str = "nenhum"  # "nenhum", "inicio" ou "janela"
 
     @property
     def orientacao(self) -> str | None:
@@ -174,7 +175,13 @@ class Analise:
     def descricao(self) -> str:
         """Linhas para o bloco do documento no prompt. Os títulos vêm do próprio documento:
         ficam dentro do bloco, tratados como dado, como o resto do texto."""
-        if self.truncado:
+        if self.truncado and self.modo_corte == "janela":
+            tamanho = (
+                f"Páginas do arquivo: {self.paginas}; caracteres enviados "
+                f"(início, seções-chave e final; páginas intermediárias omitidas): {self.caracteres}"
+            )
+            rotulo_secoes = "Seções encontradas nos trechos enviados: "
+        elif self.truncado:
             tamanho = (
                 f"Páginas do arquivo: {self.paginas}; caracteres enviados "
                 f"(só o início, texto cortado): {self.caracteres}"
@@ -189,8 +196,11 @@ class Analise:
         return "\n".join(linhas)
 
 
-def analisar(texto: str, paginas: int, *, truncado: bool = False) -> Analise:
+def analisar(
+    texto: str, paginas: int, *, truncado: bool = False, modo_corte: str = "nenhum"
+) -> Analise:
+    corte = modo_corte if modo_corte != "nenhum" else ("inicio" if truncado else "nenhum")
     return Analise(
         tipo=tipo_provavel(texto), paginas=paginas, caracteres=len(texto),
-        secoes=secoes(texto), truncado=truncado,
+        secoes=secoes(texto), truncado=truncado, modo_corte=corte,
     )
