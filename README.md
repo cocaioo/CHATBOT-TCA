@@ -369,6 +369,7 @@ Todas são lidas do `.env` (ou de variáveis de ambiente).
 | `RESUMO_MAX_CARACTERES_EXTRACAO` | `600000` | Teto de extração para documentos longos via Map-Reduce paralelo (Faixa 2) |
 | `RESUMO_BLOCO_CARACTERES` | `150000` | Tamanho alvo de cada bloco na fase Map |
 | `RESUMO_MAX_BLOCOS` | `4` | Máximo de blocos paralelos por resumo; acima disso entra a Janela Estrutural |
+| `RESUMO_MAP_MAX_TOKENS` | `1024` | Teto de tokens de saída por bloco na fase Map (evita extratos extensos em tabelas) |
 | `RESUMO_MAP_REDUCE_ATIVO` | `true` | Liga/desliga o Map-Reduce paralelo (`false` envia direto para a Janela Estrutural acima de 200 mil) |
 | `RESUMO_EXTRACAO_MAX_SEGUNDOS` | `30` | Tempo máximo de extração do texto, por resumo; o que já foi lido é resumido |
 | `EXTRACAO_PDF_SIMULTANEAS` | `2` | Extrações de texto de PDF ao mesmo tempo; as demais esperam na fila |
@@ -616,7 +617,7 @@ nela, sem Docker:
 | Componente | Detalhes |
 |---|---|
 | nginx | Portas 80 (redireciona para HTTPS) e 443, com certificado da Let's Encrypt. Repassa as requisições para a aplicação |
-| Aplicação | `/home/ubuntu/CHATBOT-TCA`, branch `homolog`, serviço `chatbot` do systemd em `127.0.0.1:8000`. Reinicia sozinha se cair e sobe junto com a instância |
+| Aplicação | `/home/ubuntu/CHATBOT-TCA`, branch `dev`, serviço `chatbot` do systemd em `127.0.0.1:8000`. Reinicia sozinha se cair e sobe junto com a instância |
 | Banco | PostgreSQL 18, acessível só de dentro da instância |
 | Configuração | `.env` na pasta da aplicação, com a senha do banco e a chave do Gemini |
 
@@ -640,11 +641,11 @@ ssh -i infra/chatbot-key.pem ubuntu@13.58.162.232
 
 ### Publicar uma nova versão
 
-Depois de atualizar a branch `homolog`, dentro da instância:
+Depois do merge na `dev`, dentro da instância:
 
 ```bash
 cd ~/CHATBOT-TCA
-git pull --ff-only origin homolog
+git pull --ff-only origin dev
 venv/bin/pip install -r requirements.txt   # só se requirements.txt mudou
 sudo systemctl restart chatbot
 ```

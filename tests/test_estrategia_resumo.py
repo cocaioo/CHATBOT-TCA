@@ -28,17 +28,19 @@ class LLMGravador:
         self.atraso = atraso
         self.resposta_reduce = resposta_reduce
         self.recebidas = []
+        self.tokens_pedidos = []
         self.concorrencia_atual = 0
         self.concorrencia_maxima = 0
 
-    async def gerar(self, mensagens):
+    async def gerar(self, mensagens, *, max_output_tokens=None):
         self.recebidas.append(mensagens)
+        self.tokens_pedidos.append(max_output_tokens)
         self.concorrencia_atual += 1
         self.concorrencia_maxima = max(self.concorrencia_maxima, self.concorrencia_atual)
         try:
             if self.atraso:
                 await asyncio.sleep(self.atraso)
-            if self.erro_map and "fichas factuais" in mensagens[0]["content"]:
+            if self.erro_map and "ficha factual" in mensagens[0]["content"]:
                 raise self.erro_map
             if self.resposta_reduce and "extratos factuais estruturados" in mensagens[0]["content"]:
                 return self.resposta_reduce
@@ -204,6 +206,10 @@ async def test_roteamento_faixa_2_map_reduce_paralelo_documento_generico(monkeyp
     assert "- Fatos bloco 1" in reduce_msg[1]["content"]
     # Documento genérico (tipo None): não exige orientação jurídica
     assert "Em sentença" not in llm.recebidas[0][1]["content"]
+    # Fase Map aplica o teto de tokens de saída; Reduce fica livre (None)
+    assert all(t == config.resumo_map_max_tokens for t in llm.tokens_pedidos[:-1])
+    assert llm.tokens_pedidos[-1] is None
+    assert "NÃO transcreva tabelas extensas" in llm.recebidas[0][0]["content"]
 
 
 async def test_roteamento_faixa_2_map_reduce_integrado(monkeypatch):
@@ -257,15 +263,22 @@ async def test_roteamento_faixa_3_janela_quando_acima_do_limite_extracao(monkeyp
     assert "páginas intermediárias omitidas" in user_msg
 
 
-async def test_fallback_automatico_para_janela_quando_map_recebe_429(monkeypatch):
+@pytest.mark.parametrize(
+    ("codigo", "mensagem"),
+    [(429, "RESOURCE_EXHAUSTED"), (503, "UNAVAILABLE")],
+    ids=["cota-429", "indisponivel-503"],
+)
+async def test_fallback_automatico_para_janela_quando_map_recebe_429_ou_503(
+    monkeypatch, codigo, mensagem
+):
     monkeypatch.setattr(config, "resumo_max_caracteres", 600)
     monkeypatch.setattr(config, "resumo_max_caracteres_extracao", 3_000)
     monkeypatch.setattr(config, "resumo_bloco_caracteres", 500)
     monkeypatch.setattr(config, "resumo_max_blocos", 4)
     monkeypatch.setattr(config, "resumo_map_reduce_ativo", True)
 
-    class Erro429(Exception):
-        code = 429
+    class ErroProvedor(Exception):
+        code = codigo
 
     doc = _texto_multipagina(
         6,
@@ -273,7 +286,7 @@ async def test_fallback_automatico_para_janela_quando_map_recebe_429(monkeypatch
         primeiro="ABERTURA DO DOCUMENTO: dados de 2026.",
         ultimo="CONCLUSAO FINAL: resultado consolidado.",
     )
-    llm = LLMGravador(respostas=["Resumo salvo pelo fallback."], erro_map=Erro429("RESOURCE_EXHAUSTED"))
+    llm = LLMGravador(respostas=["Resumo salvo pelo fallback."], erro_map=ErroProvedor(mensagem))
     conteudo, truncado = await _gerar_conteudo(llm, ["relatorio.pdf"], [doc])
 
     assert truncado is True

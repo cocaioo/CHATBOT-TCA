@@ -85,6 +85,39 @@
     button.disabled = busy;
   }
 
+  function resetPasswordVisibility(scope = document) {
+    scope.querySelectorAll("[data-password-target]").forEach((button) => {
+      const input = byId(button.dataset.passwordTarget);
+      if (input) input.type = "password";
+      button.classList.remove("is-visible");
+      button.setAttribute("aria-pressed", "false");
+      button.setAttribute("aria-label", "Mostrar senha");
+      button.title = "Mostrar senha";
+    });
+  }
+
+  function initPasswordToggles() {
+    document.querySelectorAll("[data-password-target]").forEach((button) => {
+      button.addEventListener("click", () => {
+        const input = byId(button.dataset.passwordTarget);
+        if (!input) return;
+        const show = input.type === "password";
+        input.type = show ? "text" : "password";
+        button.classList.toggle("is-visible", show);
+        button.setAttribute("aria-pressed", String(show));
+        const label = show ? "Ocultar senha" : "Mostrar senha";
+        button.setAttribute("aria-label", label);
+        button.title = label;
+        input.focus({ preventScroll: true });
+      });
+    });
+
+    ["quick-login-form", "register-form", "password-form"].forEach((formId) => {
+      const form = byId(formId);
+      if (form) form.addEventListener("reset", () => resetPasswordVisibility(form));
+    });
+  }
+
   function showAuthTab(tab) {
     const isLogin = tab === "login";
     const loginForm = byId("quick-login-form");
@@ -96,6 +129,7 @@
     byId("tab-login").setAttribute("aria-selected", String(isLogin));
     byId("tab-register").setAttribute("aria-selected", String(!isLogin));
     byId("auth-title").textContent = isLogin ? "Entrar na conta" : "Criar conta";
+    resetPasswordVisibility(byId("view-auth"));
     clearFeedback(byId("register-feedback"));
     clearFeedback(byId("quick-login-error"));
   }
@@ -318,6 +352,7 @@
   }
 
   document.addEventListener("DOMContentLoaded", () => {
+    initPasswordToggles();
     byId("tab-login").addEventListener("click", () => showAuthTab("login"));
     byId("tab-register").addEventListener("click", () => showAuthTab("register"));
     byId("register-form").addEventListener("submit", register);
