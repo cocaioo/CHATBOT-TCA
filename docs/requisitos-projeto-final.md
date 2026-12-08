@@ -51,6 +51,7 @@ Código: `app/rotas_arquivos.py`. Testes: `tests/test_arquivos.py`.
 | Seleção de arquivo PDF | `POST /resumos/arquivo` com `arquivo_id` |
 | Geração de resumo utilizando LLM | Texto extraído com `pypdf`, análise prévia (`app/analise_pdf.py`) e Gemini 3.1 Flash-Lite |
 | Armazenamento do resumo gerado | Tabela `resumos`; consulta, listagem, exclusão e download em PDF (`GET /resumos/{id}/pdf`); o resumo continua disponível se o PDF for excluído |
+| Melhoria (#33): nível de detalhamento e regerar | `detalhamento` (`breve`, `padrao`, `detalhado`) ajusta a faixa de palavras e a profundidade; `POST /resumos/{id}/regerar` gera de novo com outras opções e substitui o resumo (mesmo id) |
 
 Código: `app/rotas_resumos.py`, `app/analise_pdf.py`, `app/pdf_resumo.py`. Testes: `tests/test_resumos.py`, `tests/test_analise_pdf.py` e os de qualidade (`tests/test_qualidade.py`, com o Gemini de verdade).
 
@@ -61,6 +62,7 @@ Código: `app/rotas_resumos.py`, `app/analise_pdf.py`, `app/pdf_resumo.py`. Test
 | Seleção de múltiplos arquivos PDF | `POST /resumos/integrado` com `arquivo_ids` (2 a 10, sem repetição) |
 | Geração de resumo consolidado | Uma seção por documento e uma síntese com concordâncias, diferenças e contradições, indicando de qual documento vem cada informação |
 | Armazenamento do resumo integrado | Mesma tabela `resumos`, com as origens na ordem da seleção (`resumos_arquivos`) |
+| Melhoria (#33): documentos relacionados | Com `relacionados` = `true` (ex.: relatórios de meses diferentes do mesmo comércio), o prompt `PROMPT_INTEGRADO_RELACIONADOS` faz a leitura conjunta: pontos por tema, evolução entre os documentos e o quadro geral, nas três faixas (direta, Map-Reduce e Janela Estrutural) |
 
 ### RF-006: Interface principal pós-autenticação (issues #16, #17 e #18)
 

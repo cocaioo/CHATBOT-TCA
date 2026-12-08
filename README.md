@@ -93,6 +93,14 @@ Get-Content -Raw infra/migracao-remover-chat.sql | docker exec -i chatbot-tca-db
 Get-Content -Raw infra/migracao-remover-chat.sql | docker exec -i chatbot-tca-db-1 psql -U chatbot -d chatbot_test
 ```
 
+Se o banco `chatbot` já tinha a tabela `resumos` antes das opções de resumo (nível de
+detalhamento e documentos relacionados, #33), adicione as colunas novas (o banco de testes é
+recriado a cada teste e não precisa):
+
+```powershell
+Get-Content -Raw infra/migracao-opcoes-resumo.sql | docker exec -i chatbot-tca-db-1 psql -U chatbot -d chatbot
+```
+
 ### 2.2 Criar o ambiente virtual e instalar as dependências
 
 **Windows (PowerShell):**
@@ -458,11 +466,12 @@ Todas as rotas exigem login; o resumo ou o PDF de outro usuário responde `404`.
 
 | Endpoint | Descrição |
 |---|---|
-| `POST /resumos/arquivo` | `{"arquivo_id": "<id do PDF>"}`. Extrai o texto do PDF, gera o resumo com o modelo e o guarda. Responde `201` com o resumo. Pode levar alguns segundos. |
-| `POST /resumos/integrado` | `{"arquivo_ids": ["<id 1>", "<id 2>", ...]}`, de 2 a 10 PDFs sem repetição. Gera um único resumo consolidado, que indica de qual documento vem cada informação e aponta concordâncias e diferenças entre eles. Responde `201` com o resumo. |
+| `POST /resumos/arquivo` | `{"arquivo_id": "<id do PDF>", "detalhamento": "padrao"}`. Extrai o texto do PDF, gera o resumo com o modelo e o guarda. `detalhamento` (opcional) é `breve`, `padrao` ou `detalhado`. Responde `201` com o resumo. Pode levar alguns segundos. |
+| `POST /resumos/integrado` | `{"arquivo_ids": ["<id 1>", "<id 2>", ...], "detalhamento": "padrao", "relacionados": false}`, de 2 a 10 PDFs sem repetição. Gera um único resumo consolidado, que indica de qual documento vem cada informação. Com `relacionados: false` (padrão), os documentos são independentes: uma seção por documento e as concordâncias e diferenças entre eles. Com `relacionados: true` (ex.: relatórios de meses diferentes do mesmo comércio), a leitura é conjunta: pontos por tema, evolução entre os documentos e o quadro geral. Responde `201` com o resumo. |
+| `POST /resumos/{id}/regerar` | `{"detalhamento": "detalhado", "relacionados": true}`, ambos opcionais (o que faltar mantém o valor salvo). Gera de novo a partir dos mesmos PDFs e **substitui** o resumo: o `id` não muda e `criado_em` passa a ser a data da nova geração. Responde `200`; `409` se algum PDF de origem foi excluído; `422` para `relacionados` num resumo de um PDF. Se o modelo falhar, o resumo continua como estava. |
 | `GET /resumos?deslocamento=0` | Lista até 10 resumos do usuário, do mais recente ao mais antigo, com `resumos` e `total`. Com `arquivo_id=<id do PDF>`, lista só os resumos (simples ou integrados) que usaram aquele PDF; `404` se o PDF for de outro usuário, não existir ou já tiver sido excluído. |
 | `GET /resumos/{id}` | Um resumo. |
-| `GET /resumos/{id}/pdf` | O resumo em PDF, como anexo para download (`resumo-AAAA-MM-DD.pdf`). Traz título, data, PDFs de origem, o aviso de resumo parcial quando houver e o conteúdo formatado. |
+| `GET /resumos/{id}/pdf` | O resumo em PDF, como anexo para download (`resumo-AAAA-MM-DD.pdf`). Traz título, data, nível de detalhamento (e, no integrado, se os documentos são relacionados), PDFs de origem, o aviso de resumo parcial quando houver e o conteúdo formatado. |
 | `DELETE /resumos/{id}` | Exclui o resumo (`204`). O PDF de origem não é afetado. |
 
 #### Análise prévia do PDF
@@ -481,7 +490,9 @@ sem custo de API:
   Isso vai para o bloco do documento no prompt.
 - **Orientação:** o modelo recebe um tamanho de resumo proporcional ao documento (de 150 a 300
   palavras até 4 mil caracteres, até 800 a 1.200 palavras acima de 60 mil; no integrado, mais 150
-  por documento extra, até 1.500) e a lista do que importa no tipo identificado. Numa sentença,
+  por documento extra, até 1.500). O nível de detalhamento ajusta essa faixa: `breve` usa de 40%
+  a 50% dela (teto de 600 no integrado) e pede só o essencial; `detalhado` usa de 160% a 180%
+  (teto de 2.500) e pede todos os fatos relevantes. Vai junto a lista do que importa no tipo identificado. Numa sentença,
   por exemplo: processo, partes, pedidos, decisão sobre cada pedido, valores concedidos separados
   dos pedidos, fundamentos, custas e honorários.
 
@@ -720,7 +731,7 @@ O nginx barra abusos antes de a requisição chegar ao Python:
        proxy_pass http://127.0.0.1:8000;
    }
 
-   location ~ ^/resumos/(arquivo|integrado)$ {
+   location ~ ^/resumos/(arquivo|integrado|[0-9a-f-]+/regerar)$ {
        limit_req zone=resumo burst=5 nodelay;
        proxy_read_timeout 240s;      # o padrão do nginx (60 s) cortaria a resposta antes
        proxy_pass http://127.0.0.1:8000;
