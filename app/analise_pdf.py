@@ -20,9 +20,13 @@ LEGIBILIDADE_MINIMA = 0.5
 
 _LETRA = re.compile(r"[^\W\d_]")
 _PALAVRA = re.compile(r"[^\W\d_]{2,}")
+# Fontes CID sem mapeamento também podem sair como "(cid:12)(cid:34)": sem tratar, "cid" contaria
+# como palavra de 3 letras. Trocar cada código por uma letra isolada derruba a proporção, como "/g12".
+_CODIGO_CID = re.compile(r"\(cid:\d+\)", re.IGNORECASE)
 
 
 def texto_legivel(texto: str) -> bool:
+    texto = _CODIGO_CID.sub(" x ", texto)
     letras = len(_LETRA.findall(texto))
     if not letras:
         return False
@@ -110,14 +114,20 @@ def tipo_provavel(texto: str) -> str | None:
 # --- Seções ---
 
 MAX_SECOES = 25
+_PALAVRAS_SECAO = (
+    r"E(?:MENTA|menta)|R(?:ELAT[ÓO]RIO|elat[óo]rio)|F(?:UNDAMENTA[ÇC][ÃA]O|undamenta[çc][ãa]o)|"
+    r"D(?:ISPOSITIVO|ispositivo)|V(?:OTO|oto)|A(?:C[ÓO]RD[ÃA]O|c[óo]rd[ãa]o)|"
+    r"D(?:ECIS[ÃA]O|ecis[ãa]o)|S(?:ENTEN[ÇC]A|enten[çc]a)|C(?:ONCLUS[ÃA]O|onclus[ãa]o)|"
+    r"I(?:NTRODU[ÇC][ÃA]O|ntrodu[çc][ãa]o)|D(?:ELIBERA[ÇC][ÕO]ES|elibera[çc][õo]es)"
+)
 _TITULO = re.compile(
     r"^\s*("
-    r"(?:CL[ÁA]USULA|CAP[ÍI]TULO|SE[ÇC][ÃA]O|T[ÍI]TULO)\s+[^\s.:;-]+"  # Cláusula Primeira, Capítulo II
+    r"(?:CL[ÁA]USULA|Cl[áa]usula|CAP[ÍI]TULO|Cap[íi]tulo|SE[ÇC][ÃA]O|Se[çc][ãa]o|T[ÍI]TULO|T[íi]tulo)"
+    r"\s+[A-ZÁÉÍÓÚÂÊÔÃÕÇ\d][^\s.:;-]*"  # Cláusula Primeira, Cláusula 1ª, Capítulo II
     r"(?:\s*[-–:]\s*[^.\n]{2,60})?"  # "- DO OBJETO"
     r"|[IVX]{1,5}\s*[-–.)]\s*[^\W\d_][^.\n]{2,50}"  # I - RELATÓRIO
     # Palavra-chave sozinha na linha: "Ementa: ..." no meio de uma citação não é seção
-    r"|(?:EMENTA|RELAT[ÓO]RIO|FUNDAMENTA[ÇC][ÃA]O|DISPOSITIVO|VOTO|AC[ÓO]RD[ÃA]O|DECIS[ÃA]O|"
-    r"SENTEN[ÇC]A|CONCLUS[ÃA]O|INTRODU[ÇC][ÃA]O|DELIBERA[ÇC][ÕO]ES)(?=\s*:?\s*$)"
+    rf"|(?:{_PALAVRAS_SECAO})(?=\s*:?\s*$)"
     r")",
     re.MULTILINE,
 )
@@ -155,6 +165,7 @@ class Analise:
     paginas: int
     caracteres: int
     secoes: list[str]
+    truncado: bool = False
 
     @property
     def orientacao(self) -> str | None:
@@ -163,14 +174,23 @@ class Analise:
     def descricao(self) -> str:
         """Linhas para o bloco do documento no prompt. Os títulos vêm do próprio documento:
         ficam dentro do bloco, tratados como dado, como o resto do texto."""
-        linhas = [
-            f"Tipo provável: {self.tipo or 'não identificado'}",
-            f"Páginas: {self.paginas}; caracteres de texto: {self.caracteres}",
-        ]
+        if self.truncado:
+            tamanho = (
+                f"Páginas do arquivo: {self.paginas}; caracteres enviados "
+                f"(só o início, texto cortado): {self.caracteres}"
+            )
+            rotulo_secoes = "Seções encontradas no trecho enviado: "
+        else:
+            tamanho = f"Páginas: {self.paginas}; caracteres de texto: {self.caracteres}"
+            rotulo_secoes = "Seções encontradas: "
+        linhas = [f"Tipo provável: {self.tipo or 'não identificado'}", tamanho]
         if self.secoes:
-            linhas.append("Seções encontradas: " + " | ".join(self.secoes))
+            linhas.append(rotulo_secoes + " | ".join(self.secoes))
         return "\n".join(linhas)
 
 
-def analisar(texto: str, paginas: int) -> Analise:
-    return Analise(tipo=tipo_provavel(texto), paginas=paginas, caracteres=len(texto), secoes=secoes(texto))
+def analisar(texto: str, paginas: int, *, truncado: bool = False) -> Analise:
+    return Analise(
+        tipo=tipo_provavel(texto), paginas=paginas, caracteres=len(texto),
+        secoes=secoes(texto), truncado=truncado,
+    )

@@ -33,7 +33,7 @@ sys.path[:0] = [str(RAIZ), str(RAIZ / "tests")]
 
 from app.config import config  # noqa: E402
 from app.llm import LLMGemini  # noqa: E402
-from app.rotas_resumos import _prompt, extrair_texto  # noqa: E402
+from app.rotas_resumos import _prompt, _sem_delimitador, extrair_texto  # noqa: E402
 from corpus_qualidade import normalizar, numeros_inventados  # noqa: E402
 
 PASTA = RAIZ / "validacao" / "reais"
@@ -109,9 +109,10 @@ async def resumir(llm, estrategia: str, nome: str, extraido) -> tuple[str, int, 
         mensagens[0] = {"role": "system", "content": mensagens[0]["content"] + REGRAS_DE_RELACAO}
         return await llm.gerar(mensagens), 1, {}
     if estrategia == "C":
+        limpo = _sem_delimitador(extraido.texto)
         resposta = await llm.gerar([
             {"role": "system", "content": PROMPT_EXTRACAO},
-            {"role": "user", "content": f"<documento>\n{extraido.texto}\n</documento>"},
+            {"role": "user", "content": f"<documento>\n{limpo}\n</documento>"},
         ])
         fatos = _ler_json(resposta)
         conferidos = conferir_trechos(fatos, extraido.texto)
@@ -128,7 +129,8 @@ async def resumir(llm, estrategia: str, nome: str, extraido) -> tuple[str, int, 
         revisado = await llm.gerar([
             {"role": "system", "content": PROMPT_REVISAO},
             {"role": "user", "content": (
-                f"<documento>\n{extraido.texto}\n</documento>\n\n<resumo>\n{rascunho}\n</resumo>"
+                f"<documento>\n{_sem_delimitador(extraido.texto)}\n</documento>\n\n"
+                f"<resumo>\n{_sem_delimitador(rascunho)}\n</resumo>"
             )},
         ])
         return revisado, 2, {"mudou na revisão": "sim" if revisado.strip() != rascunho.strip() else "não"}
@@ -150,6 +152,8 @@ async def main():
     estrategias = (sys.argv[1] if len(sys.argv) > 1 else "A,B,C,D").split(",")
     execucoes = int(sys.argv[2]) if len(sys.argv) > 2 else 1
     gabaritos = carregar_gabaritos()
+    if not gabaritos:
+        sys.exit(f"Nenhum gabarito encontrado em {PASTA / 'gabaritos'} (pasta local fora do git).")
     documentos = {n: extrair_texto((PASTA / "docs" / n).read_bytes()) for n in sorted(gabaritos)}
     llm = LLMGemini()
     resultados: dict[str, list[dict]] = {}

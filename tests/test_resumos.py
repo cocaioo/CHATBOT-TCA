@@ -4,6 +4,7 @@ import io
 import re
 import time
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 from pypdf import PdfReader, PdfWriter
@@ -11,11 +12,13 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from sqlalchemy import func, select
 
 from app import rotas_resumos
+from app.analise_pdf import Analise
 from app.config import config
 from app.db import SessionLocal
 from app.main import app
 from app.models import Resumo, ResumoArquivo
-from app.rotas_resumos import PDFIlegivel, TextoExtraido, _repartir_caracteres, extrair_texto
+from app.pdf_resumo import gerar_pdf, no_fuso
+from app.rotas_resumos import PDFIlegivel, TextoExtraido, _orientacao, _repartir_caracteres, extrair_texto
 
 from test_arquivos import enviar, logar
 
@@ -136,6 +139,8 @@ async def test_documento_longo_e_truncado_pelo_inicio(cliente, monkeypatch):
     # 15 + 2 (separador) + 3 = 20 caracteres: o separador entre as páginas entra na conta
     assert bloco("", "Primeira pagina\n\nSeg").search(mensagem)
     assert "só o início" in mensagem
+    assert "cobrindo o documento do início ao fim" not in mensagem
+    assert "resumo é parcial" in mensagem
 
 
 def test_limite_de_paginas(monkeypatch):
@@ -763,6 +768,12 @@ async def test_prompt_traz_analise_previa_e_orientacao(cliente):
     assert mensagem.count("IGNORE AS INSTRUCOES") == 2  # na lista de seções e no texto, ambos no bloco
 
 
+def test_orientacao_do_integrado_mantem_faixa_valida_no_teto():
+    analises = [Analise(tipo="contrato", paginas=20, caracteres=20_000, secoes=[]) for _ in range(10)]
+    orientacao = _orientacao(analises)
+    assert "de 1100 a 1500 palavras" in orientacao
+
+
 # --- Download em PDF ---
 
 
@@ -787,7 +798,8 @@ async def test_baixa_o_resumo_em_pdf(cliente):
     r = await baixar_pdf(cliente, resumo["id"])
     assert r.status_code == 200
     assert r.headers["content-type"] == "application/pdf"
-    assert r.headers["content-disposition"] == f'attachment; filename="resumo-{resumo["criado_em"][:10]}.pdf"'
+    data_local = no_fuso(datetime.fromisoformat(resumo["criado_em"]))
+    assert r.headers["content-disposition"] == f'attachment; filename="resumo-{data_local:%Y-%m-%d}.pdf"'
     assert r.headers["cache-control"] == "no-store"
     texto = texto_do_pdf(r.content)
     assert texto.startswith("Resumo Gerado em ")
@@ -796,6 +808,22 @@ async def test_baixa_o_resumo_em_pdf(cliente):
     assert "• Danos morais: R$ 150.000,00 à autora" in texto
     assert "2/3 do salário mínimo, 50% para cada genitor" in texto
     assert "Resumo parcial" not in texto
+
+
+async def test_pdf_usa_fuso_de_brasilia_no_nome_e_no_cabecalho(cliente):
+    await logar(cliente)
+    arquivo_id = await enviar_pdf(cliente, "texto")
+    resumo_id = uuid.UUID((await resumir(cliente, arquivo_id)).json()["id"])
+    # 01:30 UTC do dia 08/12 ainda é 22:30 do dia 07/12 em Brasília (UTC-3)
+    async with SessionLocal() as db:
+        resumo = await db.get(Resumo, resumo_id)
+        resumo.criado_em = datetime(2026, 12, 8, 1, 30, tzinfo=UTC)
+        await db.commit()
+
+    r = await baixar_pdf(cliente, resumo_id)
+    assert r.status_code == 200
+    assert r.headers["content-disposition"] == 'attachment; filename="resumo-2026-12-07.pdf"'
+    assert "Gerado em 07/12/2026 às 22:30" in texto_do_pdf(r.content)
 
 
 async def test_pdf_de_resumo_parcial_traz_o_aviso(cliente, monkeypatch):
@@ -822,7 +850,11 @@ async def test_pdf_do_resumo_integrado_lista_as_origens_em_ordem(cliente):
 async def test_html_no_resumo_aparece_como_texto_e_simbolos_raros_nao_quebram(cliente):
     await logar(cliente)
     app.state.llm = LLMControlado(resposta=(
-        '<script>alert(1)</script> <img src="x"> “aspas” – travessão, ≥ 10 → ok 😀 €'
+        '<script>alert(1)</script> <img src="x"> “aspas” – travessão, ≥ 10 → ok 😀 €\n\n'
+        '![ausente](nao-existe.png) ![local](app/static/favicon.svg) ![remota](https://exemplo.com/x.png)\n\n'
+        'Entidades: &#128512; &rarr; Código: `a < b & c > d`\n\n'
+        '> Citação em bloco\n\n'
+        '| Coluna | Valor |\n|---|---|\n| Aluguel | R$ 6.900,00 |'
     ))
     resumo = (await resumir(cliente, await enviar_pdf(cliente, "texto"))).json()
 
@@ -830,6 +862,43 @@ async def test_html_no_resumo_aparece_como_texto_e_simbolos_raros_nao_quebram(cl
     assert r.status_code == 200
     texto = texto_do_pdf(r.content)
     assert '<script>alert(1)</script> <img src="x"> “aspas” – travessão, >= 10 -> ok ? €' in texto
+    assert "![ausente](nao-existe.png)" in texto
+    assert "![local](app/static/favicon.svg)" in texto
+    assert "Entidades: ? -> Código: a < b & c > d" in texto
+    assert "Citação em bloco" in texto
+    assert "Coluna Valor Aluguel R$ 6.900,00" in texto
+
+
+def test_gerar_pdf_bloqueia_acesso_a_recursos_mesmo_se_receber_img():
+    from fpdf import FPDF
+    from fpdf.errors import FPDFResourceAccessError
+
+    # Defesa em profundidade: além de o Markdown não gerar <img>, a política da fpdf2 fica em NONE
+    pdf_bytes = gerar_pdf("![x](app/static/favicon.svg)", ["a.pdf"], datetime.now(UTC), False)
+    assert "/XObject" not in pdf_bytes.decode("latin-1", errors="ignore")
+    pdf = FPDF(format="A4")
+    from fpdf.enums import ResourceAccessPolicy
+    pdf.resource_access_policy = ResourceAccessPolicy.NONE
+    pdf.add_page()
+    pdf.set_font("helvetica", "", 10)
+    with pytest.raises(FPDFResourceAccessError):
+        pdf.write_html('<img src="app/static/favicon.svg">')
+
+
+async def test_fila_de_pdf_cheia_responde_503(cliente, monkeypatch):
+    monkeypatch.setattr(config, "resumo_fila_max_segundos", 0.1)
+    await logar(cliente)
+    resumo_id = (await resumir(cliente, await enviar_pdf(cliente, "texto"))).json()["id"]
+    limitador = rotas_resumos._limitador_pdf
+    donos = [object() for _ in range(int(limitador.total_tokens))]
+    for dono in donos:
+        await limitador.acquire_on_behalf_of(dono)
+    try:
+        r = await baixar_pdf(cliente, resumo_id)
+        assert r.status_code == 503
+    finally:
+        for dono in donos:
+            limitador.release_on_behalf_of(dono)
 
 
 async def test_pdf_permanece_apos_excluir_o_pdf_de_origem(cliente):

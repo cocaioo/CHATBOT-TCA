@@ -626,3 +626,23 @@ def apresenta_valor_da_sentenca_como_final(resumo: str) -> bool:
         ):
             return True
     return False
+
+
+_RESULTADO_JULGAMENTO = re.compile(
+    r"(neg\w*|deu|dar|da|dado) (parcial )?provimento|desprovid|recurso (foi )?provido|"
+    r"(mante\w*|manteve|confirm\w*|reform\w*) (integralmente )?a sentenca"
+)
+_RESSALVA_AUSENCIA_OU_PEDIDO = re.compile(
+    r"nao (const\w*|e possivel|foi|esta|estao|foram|contem|traz|inclui|permit\w*|ha|houve)|"
+    r"cortad|incomplet|interromp|abrupt|ausent|contrarraz|apelad\w* (pedi|pleite|defend|requer)"
+)
+
+
+def afirma_resultado_do_julgamento(resumo: str) -> str | None:
+    """Devolve o trecho se alguma linha afirmar um resultado do julgamento (ignora linhas que
+    apenas explicam que o dispositivo foi cortado ou que relatam o pedido das contrarrazões)."""
+    for linha in normalizar(resumo).splitlines():
+        m = _RESULTADO_JULGAMENTO.search(linha)
+        if m and not _RESSALVA_AUSENCIA_OU_PEDIDO.search(linha):
+            return m.group(0)
+    return None

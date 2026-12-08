@@ -9,6 +9,8 @@ def test_texto_legivel():
     assert texto_legivel("a) item um\nb) item dois\nc) item três")
     # Fonte sem correspondência com letras (como no PDF do STF testado em 07/12/2026)
     assert not texto_legivel("/g4/g29/g31/g12/g49/g12/g6/g50 /g51/g12/g52/g20/g12/g36 " * 40)
+    assert not texto_legivel("(cid:12)(cid:34)(cid:56) " * 40)
+    assert not texto_legivel("Tribunal " + "(cid:12)" * 40)
     assert not texto_legivel("12.345 67.890 / - 2024")  # nenhuma letra
 
 
@@ -29,12 +31,19 @@ def test_tipo_provavel():
 def test_secoes_na_ordem_sem_repeticao():
     texto = (
         "CLÁUSULA PRIMEIRA - DO OBJETO. A locação...\n"
+        "Cláusula 2ª - Do Prazo\n"
         "I - RELATÓRIO\n"
+        "Fundamentação:\n"
         "Ementa: Ação de indenização. (citação, não é seção)\n"
+        "Cláusula contratual prevista no ajuste anterior não se aplica.\n"
+        "voto\n"
         "DISPOSITIVO\n"
-        "cláusula primeira - do objeto\n"  # cabeçalho repetido em outra página
+        "Cláusula Primeira - Do Objeto\n"  # cabeçalho repetido em outra página, com outra caixa
     )
-    assert secoes(texto) == ["CLÁUSULA PRIMEIRA - DO OBJETO", "I - RELATÓRIO", "DISPOSITIVO"]
+    assert secoes(texto) == [
+        "CLÁUSULA PRIMEIRA - DO OBJETO", "Cláusula 2ª - Do Prazo",
+        "I - RELATÓRIO", "Fundamentação", "DISPOSITIVO",
+    ]
 
 
 def test_tamanho_do_resumo_cresce_com_o_documento():
@@ -52,3 +61,10 @@ def test_descricao_da_analise():
         "Seções encontradas: SENTENÇA | II - FUNDAMENTAÇÃO",
     ]
     assert "valores concedidos separados dos valores pedidos" in analise.orientacao
+
+    truncada = analisar("ACÓRDÃO\nI - RELATÓRIO", paginas=88, truncado=True)
+    assert truncada.descricao().splitlines() == [
+        "Tipo provável: acórdão",
+        f"Páginas do arquivo: 88; caracteres enviados (só o início, texto cortado): {truncada.caracteres}",
+        "Seções encontradas no trecho enviado: ACÓRDÃO | I - RELATÓRIO",
+    ]

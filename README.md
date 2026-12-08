@@ -219,7 +219,7 @@ Conferem se o resumo gerado pelo Gemini de verdade corresponde ao conteúdo dos 
 do `pytest` comum porque gastam créditos da API: precisam de `GEMINI_API_KEY` no `.env`.
 
 ```bash
-pytest -m qualidade                         # cada caso uma vez (6 chamadas ao modelo)
+pytest -m qualidade                         # cada caso uma vez (8 chamadas ao modelo)
 QUALIDADE_EXECUCOES=3 pytest -m qualidade   # repete cada caso, para medir a taxa de acerto
 ```
 
@@ -236,6 +236,8 @@ aplicação:
 | Resumo integrado de 3 PDFs | Cita "Documento 1", "2" e "3", traz 60% dos fatos de cada um, não inventa números e aponta que o relatório comercial (receita +12,4%) e o da controladoria (receita -5,1%) se contradizem. |
 | Jurídico: sentença cível | Traz o resultado (parcialmente procedente), os valores concedidos, o pedido negado (lucros cessantes), a tese afastada, os honorários, o processo e a juíza. Não pode tratar os R$ 30 mil pedidos de danos morais como condenação (a sentença fixou R$ 10 mil), trocar autor e ré nem citar artigo de lei que não está na sentença. |
 | Jurídico: contrato de locação + termo aditivo (integrado) | Traz as condições do contrato e do aditivo e deixa claro o que o aditivo alterou: o aluguel (R$ 7.500,00 para R$ 6.900,00) e o índice de reajuste (IGP-M para IPCA). |
+| Documento longo (acórdão de 40 páginas) | Cabe inteiro no limite de 200 mil caracteres: traz pelo menos 80% dos fatos-chave espalhados no início, no meio e no fim, sem tratar o valor da sentença como final. |
+| Documento acima do limite (acórdão de 88 páginas) | Só os primeiros 200 mil caracteres chegam ao modelo (o dispositivo fica de fora): precisa avisar que o resumo é parcial e não afirmar nenhum resultado do julgamento nem fatos não enviados. |
 
 A conferência é feita por regras (busca de padrões no texto), sem outro modelo como juiz: é
 reproduzível, mas não avalia a redação nem se cada frase interpreta o documento corretamente.
@@ -288,13 +290,15 @@ PDFs). No caminho, duas lições:
 Documentos longos (acórdãos fictícios com fatos plantados no início, no meio e no fim, 3
 execuções):
 
-- **40 páginas (149 mil caracteres):** 3 de 3 aprovados, 89% dos fatos-chave. Os que faltam são,
-  em geral, do meio do documento.
+- **40 páginas (149 mil caracteres):** 3 de 3 aprovados, 94% dos fatos-chave (34 de 36). Os dois
+  que faltaram eram do meio do documento.
 - **88 páginas (331 mil caracteres, acima do limite de 200 mil):** o fim, onde está o resultado do
-  julgamento, não chega ao modelo. **0 de 3 aprovados:** em duas execuções o resumo não avisou que
-  era parcial, e em uma avisou mas mesmo assim afirmou "negou provimento", resultado que o modelo
-  nunca recebeu (o real é provimento parcial). É um risco real de alucinação com documentos acima
-  do limite.
+  julgamento, não chega ao modelo. Na primeira medição, ficou em 0 de 3 porque a orientação ainda
+  pedia para cobrir o documento "do início ao fim" e informar o que o tribunal decidiu, levando o
+  modelo a completar o desfecho ausente. Com a orientação ajustada para documentos truncados (avisar
+  na abertura que o resumo é parcial e informar quando o dispositivo ficou fora do corte, sem supor
+  o resultado), passou a **3 de 3 aprovados**, trazendo os 27 fatos presentes nos primeiros 200 mil
+  caracteres (27 de 36 do documento inteiro) sem inventar o julgamento.
 
 Documentos reais (11 PDFs públicos: 7 sentenças do TJGO, 1 acórdão do TJSP e 3 contratos ou
 aditivos de prefeituras), com gabaritos escritos à mão que incluem **erros de relação**: valor
@@ -324,7 +328,7 @@ uma pasta por caso com os PDFs enviados, o `gabarito.md` e o resumo de cada exec
 validação humana.
 
 Para repetir a comparação com outro modelo, sem mudar o `.env`:
-`LLM_MODELO=gemini-3.5-flash LLM_ORCAMENTO_RACIOCINIO=1024 pytest -m qualidade` (6 chamadas).
+`LLM_MODELO=gemini-3.5-flash LLM_ORCAMENTO_RACIOCINIO=1024 pytest -m qualidade` (8 chamadas).
 
 Os testes do gabarito (`test_gabarito_confere_com_o_texto_extraido_do_pdf` e
 `test_verificacoes_detectam_os_erros`) não chamam o modelo e rodam com o `pytest` comum.
@@ -445,9 +449,10 @@ Antes de chamar o modelo, a aplicação analisa o texto extraído de cada PDF (`
 sem custo de API:
 
 - **Legibilidade:** alguns PDFs, comuns em diários oficiais, usam fontes sem correspondência com
-  letras, e a extração devolve códigos como `/g4/g29/g31`. Resumido assim, o modelo inventava o
-  conteúdo a partir do nome do arquivo (visto num acórdão do STF). Quando menos da metade das letras
-  do texto forma palavras, o PDF é recusado com `422`. Dígitos não contam, então tabelas e
+  letras, e a extração devolve códigos como `/g4/g29/g31` ou `(cid:12)(cid:34)`. Resumido assim, o
+  modelo inventava o conteúdo a partir do nome do arquivo (visto num acórdão do STF). Quando menos
+  da metade das letras do texto forma palavras, o PDF é recusado com `422`. Dígitos não contam,
+  então tabelas e
   planilhas passam.
 - **Escopo:** tipo provável (sentença, acórdão, decisão judicial, contrato, termo aditivo, ata, lei
   ou norma), número de páginas e seções encontradas (cláusulas, "I - RELATÓRIO", "DISPOSITIVO"...).
@@ -475,10 +480,13 @@ O PDF é montado na hora a partir do resumo salvo (`app/pdf_resumo.py`), sem cha
 gravar em disco. A geração usa a `fpdf2`, que é Python puro e não depende de pacotes do sistema,
 com a fonte Helvetica embutida nos leitores de PDF. Um resumo de 1.800 palavras sai em cerca de
 160 ms. Com uma fonte TrueType levava 1 s, por isso a troca. No máximo 2 PDFs são montados ao
-mesmo tempo, para não disputar a CPU da t3.micro com o resto da API. Os símbolos fora da
+mesmo tempo, para não disputar a CPU da t3.micro com o resto da API (se a fila passar de
+`RESUMO_FILA_MAX_SEGUNDOS`, responde `503`). Tanto a data impressa no cabeçalho quanto o nome do
+arquivo (`resumo-AAAA-MM-DD.pdf`) usam o horário de Brasília (`UTC-3`). Os símbolos fora da
 codificação Windows-1252 (que cobre o português, aspas curvas, travessões e `€`) viram
-equivalentes em texto: `≥` vira `>=`, `→` vira `->` e emoji vira `?`. O HTML que vier dentro do
-resumo aparece como texto.
+equivalentes em texto: `≥` vira `>=`, `→` vira `->` e emoji vira `?`. HTML bruto e imagens em
+Markdown (`![...](...)`) não são interpretados: aparecem como texto, sem abrir arquivos locais nem
+URLs externas.
 
 Cada resumo tem `id`, `conteudo` (Markdown), `entrada_truncada`, `criado_em` e `origens`, a lista
 de PDFs de origem com `arquivo_id` e `nome`, na ordem da seleção (um item no resumo simples,

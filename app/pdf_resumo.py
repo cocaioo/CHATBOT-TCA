@@ -9,15 +9,18 @@ português, aspas curvas, travessões e marcadores. Com uma fonte TrueType a ger
 mais lenta (cerca de 1 s por resumo longo), pesado para a CPU da t3.micro. Os poucos símbolos
 fora dessa codificação viram equivalentes em texto ou "?".
 
-O conteúdo vem do modelo e pode trazer texto injetado do PDF original: o HTML que vier nele é
-escapado antes da conversão e aparece como texto.
+O conteúdo vem do modelo e pode trazer texto injetado do PDF original: HTML bruto e imagens em
+Markdown não são interpretados (aparecem como texto), e o carregamento de arquivos locais ou URLs
+externas fica bloqueado na `fpdf2`.
 """
 
 import html
+import re
 from datetime import datetime, timedelta, timezone
 
 import markdown
 from fpdf import FPDF
+from fpdf.enums import ResourceAccessPolicy
 
 # Horário de Brasília (sem horário de verão desde 2019); evita depender do tzdata no Windows
 FUSO = timezone(timedelta(hours=-3))
@@ -31,13 +34,32 @@ _EQUIVALENTES = str.maketrans({
 _COR_TITULO = "#1f3a5f"
 
 
+# Qualquer entidade HTML além das estruturais (&lt; &gt; &amp; &quot;) é resolvida e passada por
+# _para_a_fonte, para que códigos como &#128512; ou &rarr; não virem caracteres fora da fonte
+# quando o parser da fpdf2 desescapar o HTML.
+_ENTIDADE_HTML = re.compile(r"&(?!lt;|gt;|amp;|quot;)(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);")
+
+
+def no_fuso(instante: datetime) -> datetime:
+    return instante.astimezone(FUSO) if instante.tzinfo else instante
+
+
 def _para_a_fonte(texto: str) -> str:
     """Troca os símbolos que a Helvetica não tem por equivalentes em texto (ou "?")."""
     return texto.translate(_EQUIVALENTES).encode(CODIFICACAO, "replace").decode(CODIFICACAO)
 
 
 def _html_do_markdown(conteudo: str) -> str:
-    return markdown.markdown(html.escape(_para_a_fonte(conteudo), quote=False), extensions=["sane_lists"])
+    md = markdown.Markdown(extensions=["sane_lists", "tables", "fenced_code"])
+    md.preprocessors.deregister("html_block")
+    md.inlinePatterns.deregister("html")
+    for padrao in ("image_link", "image_reference", "short_image_ref"):
+        if padrao in md.inlinePatterns:
+            md.inlinePatterns.deregister(padrao)
+    convertido = md.convert(_para_a_fonte(conteudo))
+    return _ENTIDADE_HTML.sub(
+        lambda m: html.escape(_para_a_fonte(html.unescape(m.group(0)))), convertido
+    )
 
 
 def gerar_pdf(conteudo: str, origens: list[str], criado_em: datetime, entrada_truncada: bool) -> bytes:
@@ -46,6 +68,7 @@ def gerar_pdf(conteudo: str, origens: list[str], criado_em: datetime, entrada_tr
     integrado = len(origens) > 1
     titulo = "Resumo integrado" if integrado else "Resumo"
     pdf = FPDF(format="A4")
+    pdf.resource_access_policy = ResourceAccessPolicy.NONE
     pdf.core_fonts_encoding = CODIFICACAO
     pdf.set_margins(20, 18, 20)
     pdf.set_auto_page_break(True, margin=18)
@@ -57,7 +80,7 @@ def gerar_pdf(conteudo: str, origens: list[str], criado_em: datetime, entrada_tr
     pdf.cell(0, 10, titulo, new_x="LMARGIN", new_y="NEXT")
     pdf.set_font("helvetica", "", 9.5)
     pdf.set_text_color(90, 90, 90)
-    data = criado_em.astimezone(FUSO) if criado_em.tzinfo else criado_em
+    data = no_fuso(criado_em)
     pdf.cell(0, 6, f"Gerado em {data:%d/%m/%Y às %H:%M}", new_x="LMARGIN", new_y="NEXT")
     rotulo = "Documentos de origem: " if integrado else "Documento de origem: "
     pdf.multi_cell(0, 5.5, _para_a_fonte(rotulo + "; ".join(origens)), new_x="LMARGIN", new_y="NEXT")

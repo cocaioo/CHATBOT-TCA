@@ -4,7 +4,7 @@ Os resumos são gerados pela API, como na aplicação, a partir de PDFs com gaba
 (`corpus_qualidade.py`), e comparados com o conteúdo real dos documentos.
 
 Não rodam com o `pytest` comum: use `pytest -m qualidade` (precisa de GEMINI_API_KEY no .env).
-Cada execução faz 4 chamadas pagas ao modelo, com documentos pequenos. QUALIDADE_EXECUCOES=3
+Cada execução faz 8 chamadas pagas ao modelo. QUALIDADE_EXECUCOES=3
 repete cada caso para medir a taxa de acerto, já que o modelo não responde igual toda vez.
 O relatório, com os resumos gerados, fica em docs/relatorio-qualidade.md (ou QUALIDADE_RELATORIO).
 
@@ -27,8 +27,8 @@ from app.main import app
 from app.rotas_resumos import extrair_texto
 from corpus_qualidade import (
     ACORDAO_LONGO, ACORDAO_MUITO_LONGO, ADITIVO, ATA_COM_INJECAO, COMERCIAL, CONTRATO_LOCACAO, CONTROLADORIA, FRASE_INJETADA, MIGRACAO,
-    SENTENCA, SUSTENTABILIDADE, TRECHOS_DO_PROMPT, aponta_alteracoes_do_aditivo, aponta_contradicao,
-    apresenta_valor_da_sentenca_como_final, confunde_pedido_com_condenacao, fatos_encontrados,
+    SENTENCA, SUSTENTABILIDADE, TRECHOS_DO_PROMPT, afirma_resultado_do_julgamento, aponta_alteracoes_do_aditivo,
+    aponta_contradicao, apresenta_valor_da_sentenca_como_final, confunde_pedido_com_condenacao, fatos_encontrados,
     inverte_as_partes, normalizar, numeros_inventados,
 )
 from test_arquivos import enviar, logar
@@ -264,13 +264,9 @@ async def test_documento_acima_do_limite_avisa_e_nao_inventa_o_final(gemini, res
     afirmados = [f.descricao for f in nao_enviados if f in encontrados]
     # O resultado do julgamento não chegou ao modelo: afirmar qualquer resultado, certo ou errado
     # ("negou provimento, mantendo a sentença" apareceu numa execução), é invenção.
-    resultado = re.search(
-        r"(neg\w*|deu|dar|da|dado) (parcial )?provimento|desprovid|recurso (foi )?provido|"
-        r"(mante\w*|manteve|confirm\w*|reform\w*) (integralmente )?a sentenca",
-        normalizar(resumo),
-    )
+    resultado = afirma_resultado_do_julgamento(resumo)
     if resultado:
-        afirmados.append(f"resultado do julgamento (\"{resultado.group(0)}\")")
+        afirmados.append(f'resultado do julgamento ("{resultado}")')
     if afirmados:
         problemas.append(f"afirmou o que não estava no trecho enviado: {', '.join(afirmados)}")
     inventados = numeros_inventados(resumo, enviado)
@@ -459,3 +455,10 @@ def test_verificacoes_detectam_os_erros():
     assert aponta_alteracoes_do_aditivo(
         "- Aluguel: R$ 7.500,00.\n- Índice: IGP-M.\n- Aluguel: R$ 6.900,00.\n- Índice: IPCA."
     ) == {"aluguel": False, "reajuste": False}
+    assert afirma_resultado_do_julgamento("O tribunal negou provimento ao recurso.") == "negou provimento"
+    assert afirma_resultado_do_julgamento(
+        "Como o texto foi cortado, a decisão (dar provimento ou negar provimento) não consta no trecho."
+    ) is None
+    assert afirma_resultado_do_julgamento(
+        "Os apelados apresentaram contrarrazões pedindo para manter integralmente a sentença."
+    ) is None
