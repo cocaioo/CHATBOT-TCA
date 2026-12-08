@@ -1061,6 +1061,11 @@ async def test_regerar_sem_opcoes_mantem_as_salvas(cliente):
     assert (r.json()["detalhamento"], r.json()["relacionados"]) == ("breve", False)
     assert llm.recebidas[-1][0]["content"] == rotas_resumos.PROMPT_INTEGRADO
 
+    # Sem corpo nenhum também vale
+    r = await cliente.post(f"/resumos/{resumo['id']}/regerar")
+    assert r.status_code == 200
+    assert (r.json()["detalhamento"], r.json()["relacionados"]) == ("breve", False)
+
 
 async def test_regerar_resumo_alheio_ou_inexistente_responde_404(novo_cliente):
     ana = await logar(novo_cliente(), "ana")

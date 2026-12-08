@@ -796,14 +796,15 @@ async def gerar_resumo_integrado(
 )
 async def regerar_resumo(
     resumo_id: uuid.UUID,
-    dados: RegerarResumo,
     request: Request,
+    dados: RegerarResumo | None = None,  # sem corpo: mantém as opções salvas
     usuario: Usuario = Depends(obter_usuario_atual),
     db: AsyncSession = Depends(obter_db),
 ):
     """Gera de novo o conteúdo a partir dos mesmos PDFs, com as opções pedidas (o que não for
     informado mantém o valor salvo), e substitui o resumo: o id não muda e `criado_em` passa a
     ser a data da nova geração. Se a geração falhar, o resumo continua como estava."""
+    dados = dados or RegerarResumo()
     resumo = await db.scalar(select(Resumo).where(Resumo.id == resumo_id, _do_usuario(usuario)))
     if resumo is None:
         raise _erro_resumo_inexistente()

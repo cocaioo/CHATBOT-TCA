@@ -731,7 +731,7 @@ O nginx barra abusos antes de a requisição chegar ao Python:
        proxy_pass http://127.0.0.1:8000;
    }
 
-   location ~ ^/resumos/(arquivo|integrado|[0-9a-f-]+/regerar)$ {
+   location ~ ^/resumos/(arquivo|integrado|[0-9a-fA-F-]+/regerar)$ {
        limit_req zone=resumo burst=5 nodelay;
        proxy_read_timeout 240s;      # o padrão do nginx (60 s) cortaria a resposta antes
        proxy_pass http://127.0.0.1:8000;
