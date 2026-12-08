@@ -32,6 +32,7 @@ from .config import config
 from .db import obter_db
 from .llm import ClienteLLM, Mensagens
 from .models import Arquivo, Resumo, ResumoArquivo, Usuario
+from .pdf_resumo import gerar_pdf
 from .rotas_arquivos import localizar_pdf, obter_arquivos_do_usuario
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,8 @@ PISO_SEGUNDOS_POR_PDF = 2.0
 # Marcações que delimitam o documento no prompt; removidas do texto para ele não "fechar" o bloco
 _DELIMITADOR = re.compile(r"<\s*/?\s*documento\s*>", re.IGNORECASE)
 _limitador_extracao = anyio.CapacityLimiter(config.extracao_pdf_simultaneas)
+# Poucos PDFs de resumo montados ao mesmo tempo, para não disputar a CPU com o resto da API
+_limitador_pdf = anyio.CapacityLimiter(2)
 
 PROMPT_RESUMO = (
     "Você resume documentos. Escreva, em português do Brasil, um resumo fiel do documento "
@@ -432,6 +435,40 @@ async def consultar_resumo(
     if resumo is None:
         raise _erro_resumo_inexistente()
     return resumo
+
+
+@router.get(
+    "/{resumo_id}/pdf", summary="Baixar um resumo em PDF",
+    response_class=Response,
+    responses={
+        200: {"content": {"application/pdf": {}}, "description": "O resumo em PDF, como anexo para download"},
+        404: {"description": "Resumo inexistente ou de outro usuário"},
+    },
+)
+async def baixar_resumo_pdf(
+    resumo_id: uuid.UUID,
+    usuario: Usuario = Depends(obter_usuario_atual),
+    db: AsyncSession = Depends(obter_db),
+):
+    """Monta o PDF na hora a partir do resumo salvo, sem chamar o modelo. Para um botão de
+    download no front-end, basta um link para esta rota: o cookie de sessão vai junto."""
+    resumo = await db.scalar(select(Resumo).where(Resumo.id == resumo_id, _do_usuario(usuario)))
+    if resumo is None:
+        raise _erro_resumo_inexistente()
+    origens = [origem.nome for origem in resumo.origens]
+    await liberar_conexao(db)  # não segura a conexão enquanto o PDF é montado
+    async with _limitador_pdf:
+        pdf = await anyio.to_thread.run_sync(
+            gerar_pdf, resumo.conteudo, origens, resumo.criado_em, resumo.entrada_truncada
+        )
+    return Response(
+        content=pdf,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="resumo-{resumo.criado_em:%Y-%m-%d}.pdf"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.delete(
