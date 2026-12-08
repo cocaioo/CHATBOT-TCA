@@ -416,6 +416,21 @@ def empacotar_blocos(
     if len(grupos_brutos) > max_blocos:
         grupos_brutos = _agrupar(tamanho_bloco)
 
+    # Evita bloco final minúsculo (ex.: 2 páginas finais sobrando) quando cabe no penúltimo bloco
+    while len(grupos_brutos) > 2:
+        penultimo = grupos_brutos[-2]
+        ultimo = grupos_brutos[-1]
+        tam_combinado = (
+            sum(len(f[3]) for f in penultimo)
+            + sum(len(f[3]) for f in ultimo)
+            + len(SEPARADOR_PAGINAS) * (len(penultimo) + len(ultimo) - 1)
+        )
+        if tam_combinado <= tamanho_bloco:
+            grupos_brutos[-2] = penultimo + ultimo
+            grupos_brutos.pop()
+        else:
+            break
+
     if len(grupos_brutos) > max_blocos or len(grupos_brutos) < 2:
         return None
 
@@ -526,12 +541,15 @@ def mensagens_reduce(
 
 
 def _eh_erro_fallback(erro: BaseException) -> bool:
-    """Erros temporários de cota (429) ou alta demanda (503) em que vale degradar para 1 chamada."""
+    """Erros temporários de cota (429), alta demanda (503) ou deadline (504) em que vale degradar."""
     codigo = getattr(erro, "code", None) or getattr(erro, "status_code", None)
-    if codigo in (429, 503):
+    if codigo in (429, 503, 504):
         return True
     texto = str(erro)
-    return any(sinal in texto for sinal in ("RESOURCE_EXHAUSTED", "UNAVAILABLE", "429", "503"))
+    return any(
+        sinal in texto
+        for sinal in ("RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED", "429", "503", "504")
+    )
 
 
 async def _chamar_llm(
@@ -567,37 +585,54 @@ async def executar_map_reduce(
     extratos: list[str | None] = [None] * len(blocos)
 
     async def rodar_map(pos: int, bloco: BlocoMap) -> None:
-        restante = prazo_final - time.monotonic()
-        if restante <= 0:
-            raise TimeoutError("Tempo esgotado antes da fase Map")
-        try:
-            with anyio.fail_after(min(_ESPERA_FILA_LLM_SEGUNDOS, restante)):
-                await sem.acquire()
-        except TimeoutError as exc:
-            raise FallbackJanela("fila global da LLM ocupada") from exc
-        try:
-            restante_chamada = prazo_final - time.monotonic()
-            if restante_chamada <= 0:
-                raise TimeoutError("Tempo esgotado na fase Map")
-            with anyio.fail_after(restante_chamada):
-                resposta = (
-                    await _chamar_llm(
-                        llm,
-                        mensagens_map(bloco, integrado=integrado),
-                        max_output_tokens=config.resumo_map_max_tokens,
+        mensagens = mensagens_map(bloco, integrado=integrado)
+        for tentativa in range(2):
+            restante = prazo_final - time.monotonic()
+            if restante <= 0:
+                raise TimeoutError("Tempo esgotado antes da fase Map")
+            try:
+                with anyio.fail_after(min(_ESPERA_FILA_LLM_SEGUNDOS, restante)):
+                    await sem.acquire()
+            except TimeoutError as exc:
+                raise FallbackJanela("fila global da LLM ocupada") from exc
+            try:
+                restante_chamada = prazo_final - time.monotonic()
+                if restante_chamada <= 0:
+                    raise TimeoutError("Tempo esgotado na fase Map")
+                limite_tentativa = min(config.resumo_map_timeout_segundos, restante_chamada)
+                with anyio.fail_after(limite_tentativa):
+                    resposta = (
+                        await _chamar_llm(
+                            llm,
+                            mensagens,
+                            max_output_tokens=config.resumo_map_max_tokens,
+                        )
+                    ).strip()
+            except TimeoutError as exc:
+                sobra = prazo_final - time.monotonic()
+                if sobra <= 0:
+                    raise
+                if tentativa == 0 and sobra > 10.0:
+                    logger.warning(
+                        "Bloco %d/%d excedeu %.1fs; tentando novamente",
+                        bloco.indice,
+                        bloco.total_blocos,
+                        limite_tentativa,
                     )
-                ).strip()
-        except TimeoutError:
-            raise
-        except Exception as erro:
-            if _eh_erro_fallback(erro):
-                raise FallbackJanela(f"indisponibilidade/cota na fase Map ({erro})") from erro
-            raise
-        finally:
-            sem.release()
-        if not resposta:
-            raise RuntimeError(f"Bloco {bloco.indice} retornou extrato vazio")
-        extratos[pos] = resposta
+                    continue
+                if sobra > 5.0:
+                    raise FallbackJanela(f"timeout no bloco {bloco.indice}/{bloco.total_blocos}") from exc
+                raise
+            except Exception as erro:
+                if _eh_erro_fallback(erro):
+                    raise FallbackJanela(f"indisponibilidade/cota na fase Map ({erro})") from erro
+                raise
+            finally:
+                sem.release()
+            if not resposta:
+                raise RuntimeError(f"Bloco {bloco.indice} retornou extrato vazio")
+            extratos[pos] = resposta
+            return
 
     try:
         async with anyio.create_task_group() as tg:

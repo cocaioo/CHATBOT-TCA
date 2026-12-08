@@ -244,6 +244,112 @@ a.btn {
   }
 }
 
+@keyframes deslizar {
+  0% {
+    transform: translateX(-110%);
+  }
+  50% {
+    transform: translateX(130%);
+  }
+  100% {
+    transform: translateX(-110%);
+  }
+}
+
+/* Carregamento inline (boot / abertura de resumo) */
+.inline-loader {
+  display: inline-block;
+  width: 24px;
+  height: 24px;
+  margin-bottom: 10px;
+  border: 2.5px solid var(--line);
+  border-top-color: var(--ink);
+  border-radius: 50%;
+  animation: girar 0.75s linear infinite;
+}
+
+/* Pop-up / modal animado de carregamento */
+.loading-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(24, 24, 22, 0.42);
+}
+
+[data-theme="dark"] .loading-modal {
+  background: rgba(0, 0, 0, 0.66);
+}
+
+.loading-modal-card {
+  width: min(100%, 380px);
+  padding: 28px 24px 22px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  text-align: center;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.16);
+}
+
+.loading-modal-visual {
+  display: grid;
+  place-items: center;
+  margin-bottom: 14px;
+}
+
+.loading-ring {
+  display: inline-block;
+  width: 36px;
+  height: 36px;
+  border: 3px solid var(--line);
+  border-top-color: var(--ink);
+  border-radius: 50%;
+  animation: girar 0.75s linear infinite;
+}
+
+.loading-modal-title {
+  margin: 0 0 6px;
+  color: var(--ink);
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.loading-modal-desc {
+  margin: 0;
+  min-height: 2.8em;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.loading-progress {
+  position: relative;
+  height: 5px;
+  margin: 16px 0 10px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+
+.loading-progress-bar {
+  display: block;
+  width: 44%;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ink);
+  animation: deslizar 1.4s ease-in-out infinite;
+}
+
+.loading-modal-timer {
+  margin: 0;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
 /* Cabeçalho e Cota */
 .dash-header {
   display: flex;

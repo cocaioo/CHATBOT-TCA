@@ -370,6 +370,7 @@ Todas são lidas do `.env` (ou de variáveis de ambiente).
 | `RESUMO_BLOCO_CARACTERES` | `150000` | Tamanho alvo de cada bloco na fase Map |
 | `RESUMO_MAX_BLOCOS` | `4` | Máximo de blocos paralelos por resumo; acima disso entra a Janela Estrutural |
 | `RESUMO_MAP_MAX_TOKENS` | `1024` | Teto de tokens de saída por bloco na fase Map (evita extratos extensos em tabelas) |
+| `RESUMO_MAP_TIMEOUT_SEGUNDOS` | `25` | Timeout por tentativa de bloco na fase Map (permite retry ou fallback antes dos 90 s) |
 | `RESUMO_MAP_REDUCE_ATIVO` | `true` | Liga/desliga o Map-Reduce paralelo (`false` envia direto para a Janela Estrutural acima de 200 mil) |
 | `RESUMO_EXTRACAO_MAX_SEGUNDOS` | `30` | Tempo máximo de extração do texto, por resumo; o que já foi lido é resumido |
 | `EXTRACAO_PDF_SIMULTANEAS` | `2` | Extrações de texto de PDF ao mesmo tempo; as demais esperam na fila |

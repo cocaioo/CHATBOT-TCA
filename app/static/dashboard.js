@@ -177,6 +177,48 @@
   }
 
   // Regiões sempre presentes na página: leitores de tela anunciam o texto novo.
+  let loadingModalInterval = null;
+
+  function showLoadingModal({ title, description, stages = null }) {
+    const modal = $("loading-modal");
+    const titleEl = $("loading-modal-title");
+    const descEl = $("loading-modal-desc");
+    const timerEl = $("loading-modal-timer");
+    if (!modal || !titleEl || !descEl || !timerEl) return;
+
+    if (loadingModalInterval) {
+      clearInterval(loadingModalInterval);
+      loadingModalInterval = null;
+    }
+
+    const startedAt = Date.now();
+    titleEl.textContent = title;
+    descEl.textContent = description;
+    timerEl.textContent = "Tempo decorrido: 0s";
+    modal.hidden = false;
+
+    loadingModalInterval = setInterval(() => {
+      const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+      timerEl.textContent = `Tempo decorrido: ${elapsed}s`;
+      if (Array.isArray(stages)) {
+        let current = description;
+        for (const stage of stages) {
+          if (elapsed >= stage.afterSeconds) current = stage.text;
+        }
+        if (descEl.textContent !== current) descEl.textContent = current;
+      }
+    }, 1000);
+  }
+
+  function hideLoadingModal() {
+    if (loadingModalInterval) {
+      clearInterval(loadingModalInterval);
+      loadingModalInterval = null;
+    }
+    const modal = $("loading-modal");
+    if (modal) modal.hidden = true;
+  }
+
   function announce(message, kind = "status") {
     const region = $(kind === "alert" ? "live-alert" : "live-status");
     if (!region) return;
@@ -361,6 +403,7 @@
     updateSelectionBar();
     renderFilterChip();
     setUploading(false);
+    hideLoadingModal();
     $("dash-grid")?.setAttribute("aria-busy", "false");
     resetDownloadButton();
     for (const id of [
@@ -786,6 +829,10 @@
     }
 
     setUploading(true, file.name);
+    showLoadingModal({
+      title: "Enviando PDF",
+      description: `Transferindo "${file.name}" para o servidor...`,
+    });
     try {
       // Confere a assinatura %PDF- antes de enviar o arquivo inteiro.
       try {
@@ -813,7 +860,10 @@
       if (err instanceof SessionExpiredError || state !== owner) return;
       showFeedback(describeError(err, "Erro ao enviar o PDF."), "error");
     } finally {
-      if (state === owner) setUploading(false);
+      if (state === owner) {
+        setUploading(false);
+        hideLoadingModal();
+      }
     }
   }
 
@@ -858,6 +908,15 @@
     const loadingMessage = `Gerando ${label} com o Gemini... isso pode levar alguns segundos.`;
     setGenerating(true, loadingMessage);
     showFeedback(loadingMessage, "loading");
+    showLoadingModal({
+      title: integrated ? "Gerando resumo integrado" : "Gerando resumo",
+      description: "Extraindo texto e analisando a estrutura do documento...",
+      stages: [
+        { afterSeconds: 3, text: "Processando conteúdo com o Gemini..." },
+        { afterSeconds: 10, text: "Consolidando pontos principais, datas e valores..." },
+        { afterSeconds: 22, text: "Documento extenso — finalizando síntese completa..." },
+      ],
+    });
 
     try {
       const res = await apiFetch(integrated ? "/resumos/integrado" : "/resumos/arquivo", {
@@ -885,7 +944,10 @@
       setGenerating(false);
       showFeedback(describeError(err, "Erro ao gerar o resumo."), "error");
     } finally {
-      if (state === owner && state.isGenerating) setGenerating(false);
+      if (state === owner) {
+        if (state.isGenerating) setGenerating(false);
+        hideLoadingModal();
+      }
     }
   }
 
@@ -1205,6 +1267,10 @@
     }
     hideFeedback();
     announce("Gerando o PDF do resumo...");
+    showLoadingModal({
+      title: "Gerando PDF do resumo",
+      description: "Formatando o documento para download...",
+    });
     try {
       const res = await apiFetch(`/resumos/${encodeURIComponent(resumo.id)}/pdf`, { cache: "no-store" });
       if (!res.ok) throw new Error(await errorMessage(res, "download", "Não foi possível baixar o PDF."));
@@ -1229,6 +1295,7 @@
       if (state === owner) {
         state.isDownloading = false;
         resetDownloadButton();
+        hideLoadingModal();
       }
     }
   }

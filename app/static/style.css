@@ -281,12 +281,22 @@ h1 {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *,
+  *:not(.loading-ring):not(.loading-progress-bar):not(.feedback-spinner):not(.inline-loader),
   *::before,
   *::after {
     scroll-behavior: auto !important;
     animation-duration: .01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: .01ms !important;
+  }
+
+  .loading-ring,
+  .feedback-spinner,
+  .inline-loader {
+    animation-duration: 1.8s;
+  }
+
+  .loading-progress-bar {
+    animation-duration: 2.6s;
   }
 }
