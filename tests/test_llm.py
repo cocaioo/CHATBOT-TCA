@@ -39,6 +39,10 @@ def test_configuracao_desliga_raciocinio(monkeypatch):
     cfg = cliente._configuracao("Seja breve.")
     assert cfg.system_instruction == "Seja breve."
     assert cfg.thinking_config.thinking_budget == 0
+    assert cfg.max_output_tokens is None
+
+    cfg_limitada = cliente._configuracao("Seja breve.", max_output_tokens=1024)
+    assert cfg_limitada.max_output_tokens == 1024
 
 
 def test_repete_so_falhas_temporarias_do_gemini(monkeypatch):

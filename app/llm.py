@@ -17,7 +17,7 @@ Mensagens = list[dict[str, str]]
 
 
 class ClienteLLM(Protocol):
-    async def gerar(self, mensagens: Mensagens) -> str: ...
+    async def gerar(self, mensagens: Mensagens, *, max_output_tokens: int | None = None) -> str: ...
 
 
 class LLMFalso:
@@ -26,7 +26,7 @@ class LLMFalso:
     def __init__(self, atraso: float = 0.05) -> None:
         self.atraso = atraso
 
-    async def gerar(self, mensagens: Mensagens) -> str:
+    async def gerar(self, mensagens: Mensagens, *, max_output_tokens: int | None = None) -> str:
         pedido = next((m["content"] for m in reversed(mensagens) if m["role"] == "user"), "")
         await asyncio.sleep(self.atraso)
         return f"[modelo simulado] Você perguntou: {pedido}"
@@ -88,19 +88,22 @@ class LLMGemini:
 
         self.cliente = genai.Client(api_key=config.gemini_api_key, http_options=opcoes_http())
 
-    def _configuracao(self, sistema: str | None):
+    def _configuracao(self, sistema: str | None, max_output_tokens: int | None = None):
         from google.genai import types
 
         return types.GenerateContentConfig(
             system_instruction=sistema,
+            max_output_tokens=max_output_tokens,
             # 0 desliga o "raciocínio" do Gemini: a resposta chega mais cedo.
             thinking_config=types.ThinkingConfig(thinking_budget=config.llm_orcamento_raciocinio),
         )
 
-    async def gerar(self, mensagens: Mensagens) -> str:
+    async def gerar(self, mensagens: Mensagens, *, max_output_tokens: int | None = None) -> str:
         sistema, conteudos = para_gemini(mensagens)
         resposta = await self.cliente.aio.models.generate_content(
-            model=config.llm_modelo, contents=conteudos, config=self._configuracao(sistema)
+            model=config.llm_modelo,
+            contents=conteudos,
+            config=self._configuracao(sistema, max_output_tokens=max_output_tokens),
         )
         return resposta.text or ""
 
