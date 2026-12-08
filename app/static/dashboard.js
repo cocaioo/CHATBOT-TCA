@@ -2,24 +2,65 @@
   const PAGE_SIZE = 10;
   const MAX_PDF_BYTES = 50 * 1024 * 1024;
   const MAX_INTEGRATED_FILES = 10;
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const DEFAULT_TITLE = document.title;
+  const NETWORK_ERROR = "Não foi possível conectar ao servidor. Verifique sua conexão e tente novamente.";
 
-  const state = {
-    user: null,
-    filesOffset: 0,
-    filesTotal: 0,
-    files: [],
-    selectedFiles: new Map(), // id -> nome (preserva ordem de seleção)
-    summariesOffset: 0,
-    summariesTotal: 0,
-    summaries: [],
-    filterFileId: null,
-    filterFileName: null,
-    activeSummary: null,
-    isUploading: false,
-    isGenerating: false,
+  // Mensagens usadas quando a resposta não traz um "detail" legível (por exemplo, uma página
+  // de erro HTML do proxy no lugar do JSON da API).
+  const STATUS_MESSAGES = {
+    upload: {
+      400: "O envio foi interrompido. Tente novamente.",
+      413: "O PDF ultrapassa o limite de 50 MB ou a sua cota de 500 MB.",
+      415: "O arquivo enviado não é um PDF válido.",
+      507: "O servidor está sem espaço para novos arquivos. Tente novamente mais tarde.",
+    },
+    generate: {
+      404: "Um dos PDFs não foi encontrado. Atualize a lista e tente de novo.",
+      422: "Não foi possível ler o texto de um dos PDFs (sem texto, protegido ou ilegível).",
+      502: "O modelo falhou ao gerar o resumo. Tente novamente.",
+      503: "O servidor está ocupado gerando outros resumos. Tente novamente em instantes.",
+      504: "O modelo demorou demais para responder. Tente novamente.",
+    },
+    download: {
+      404: "Este resumo não existe mais (pode ter sido excluído).",
+      503: "O servidor está ocupado gerando outros PDFs. Tente novamente em instantes.",
+    },
   };
 
+  function initialState() {
+    return {
+      user: null,
+      view: null,
+      filesOffset: 0,
+      filesTotal: 0,
+      files: [],
+      selectedFiles: new Map(), // id -> nome (preserva a ordem de seleção)
+      summariesOffset: 0,
+      summariesTotal: 0,
+      summaries: [],
+      filterFileId: null,
+      filterFileName: null,
+      activeSummary: null,
+      pendingFeedback: null,
+      isUploading: false,
+      isGenerating: false,
+      generatingMessage: null,
+      isDownloading: false,
+    };
+  }
+
+  let state = initialState();
+
+  // Cada carregamento recebe um número; uma resposta que chega depois de outra requisição
+  // mais nova (filtro trocado, página trocada, logout) é descartada.
+  const requestSeq = { files: 0, summaries: 0, summary: 0, profile: 0 };
+
+  class SessionExpiredError extends Error {}
+
   // --- Utilitários ---
+  const $ = (id) => document.getElementById(id);
+
   function formatBytes(bytes) {
     if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
     const units = ["B", "KB", "MB", "GB"];
@@ -45,43 +86,171 @@
     });
   }
 
+  function dateStamp(iso) {
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return "resumo";
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  }
+
+  function escapeHtml(text) {
+    return String(text ?? "").replace(
+      /[<>&"']/g,
+      (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&#39;" })[c],
+    );
+  }
+
+  // Só a formatação de texto do Markdown vira HTML. O resumo vem do modelo a partir do PDF
+  // enviado, então pode repetir HTML injetado no documento (<img>, <style>, <form>...).
+  const SANITIZE_OPTIONS = {
+    ALLOWED_TAGS: [
+      "p", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6", "strong", "em", "del", "code", "pre",
+      "blockquote", "ul", "ol", "li", "table", "thead", "tbody", "tr", "th", "td", "a",
+    ],
+    ALLOWED_ATTR: ["href", "title", "align", "start"],
+    ALLOWED_URI_REGEXP: /^(?:https?:|mailto:)/i,
+  };
+  let markdownParser = null;
+
+  function renderMarkdownSafe(markdownText) {
+    // Sem o marked ou o DOMPurify, nada de HTML: mostra o Markdown cru, escapado.
+    if (!window.marked?.Marked || !window.DOMPurify?.sanitize) {
+      return `<pre class="markdown-raw">${escapeHtml(markdownText)}</pre>`;
+    }
+    if (!markdownParser) {
+      markdownParser = new window.marked.Marked({
+        gfm: true,
+        breaks: true,
+        renderer: {
+          // HTML cru e imagens do Markdown aparecem como texto, como no PDF baixado (pdf_resumo.py).
+          html: ({ text }) => escapeHtml(text),
+          image: ({ text }) => escapeHtml(text),
+        },
+      });
+      window.DOMPurify.addHook("afterSanitizeAttributes", (node) => {
+        if (node.tagName === "A" && node.hasAttribute("href")) {
+          node.setAttribute("target", "_blank");
+          node.setAttribute("rel", "noopener noreferrer");
+        }
+      });
+    }
+    return window.DOMPurify.sanitize(markdownParser.parse(markdownText || ""), SANITIZE_OPTIONS);
+  }
+
+  function describeError(err, fallback) {
+    if (err instanceof TypeError) return NETWORK_ERROR; // falha de rede no fetch
+    return err?.message || fallback;
+  }
+
+  async function errorMessage(res, context, fallback) {
+    let detail = null;
+    try {
+      if ((res.headers.get("Content-Type") || "").includes("json")) {
+        detail = (await res.json())?.detail;
+      }
+    } catch {
+      // corpo vazio ou inválido
+    }
+    if (typeof detail === "string" && detail.trim()) return detail;
+    const byStatus = context && STATUS_MESSAGES[context]?.[res.status];
+    if (byStatus) return byStatus;
+    if (Array.isArray(detail) && detail[0]?.msg) return detail[0].msg;
+    return res.status >= 500 ? `${fallback} (erro ${res.status} no servidor)` : fallback;
+  }
+
+  // fetch das rotas que exigem login: um 401 encerra a sessão no front-end. Uma resposta que
+  // chega depois de um logout (outra sessão) não mexe na sessão atual.
+  async function apiFetch(url, options = {}) {
+    const owner = state;
+    const res = await fetch(url, { credentials: "same-origin", ...options });
+    if (res.status === 401) {
+      if (state === owner && state.user) {
+        endSession({ message: "Sua sessão expirou. Entre novamente para continuar." });
+      }
+      throw new SessionExpiredError();
+    }
+    return res;
+  }
+
+  // Regiões sempre presentes na página: leitores de tela anunciam o texto novo.
+  function announce(message, kind = "status") {
+    const region = $(kind === "alert" ? "live-alert" : "live-status");
+    if (!region) return;
+    region.textContent = "";
+    setTimeout(() => {
+      region.textContent = message;
+    }, 60);
+  }
+
   function showFeedback(message, type = "info") {
-    const banner = document.getElementById("dash-feedback");
-    const text = document.getElementById("dash-feedback-text");
+    const banner = $("dash-feedback");
+    const text = $("dash-feedback-text");
     if (!banner || !text) return;
     banner.className = "feedback-banner";
     if (type === "error") banner.classList.add("is-error");
     if (type === "success") banner.classList.add("is-success");
+    if (type === "loading") banner.classList.add("is-loading");
     text.textContent = message;
     banner.hidden = false;
+    announce(message, type === "error" ? "alert" : "status");
   }
 
   function hideFeedback() {
-    const banner = document.getElementById("dash-feedback");
+    // Enquanto um resumo é gerado, o aviso de carregamento volta no lugar de outro aviso.
+    if (state.isGenerating && state.generatingMessage) {
+      const banner = $("dash-feedback");
+      if (banner && !banner.classList.contains("is-loading")) {
+        showFeedback(state.generatingMessage, "loading");
+      }
+      return;
+    }
+    const banner = $("dash-feedback");
     if (banner) banner.hidden = true;
   }
 
-  async function extractErrorMessage(response, fallback) {
-    try {
-      const data = await response.json();
-      if (typeof data?.detail === "string") return data.detail;
-      if (Array.isArray(data?.detail) && data.detail[0]?.msg) return data.detail[0].msg;
-    } catch {
-      // ignora erro de parse
-    }
-    return fallback;
+  function prefersReducedMotion() {
+    return window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
   }
 
-  function renderMarkdownSafe(markdownText) {
-    const rawHtml = window.marked
-      ? window.marked.parse(markdownText || "", { breaks: true, gfm: true })
-      : `<pre>${(markdownText || "").replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]))}</pre>`;
-    return window.DOMPurify ? window.DOMPurify.sanitize(rawHtml) : rawHtml;
+  function navigate(hash, feedback = null) {
+    state.pendingFeedback = feedback;
+    if (location.hash === hash) {
+      renderRoute();
+    } else {
+      location.hash = hash;
+    }
+  }
+
+  function focusHeading(el) {
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    el.scrollIntoView({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" });
+  }
+
+  function renderAvatar(el, user) {
+    if (!el) return;
+    el.textContent = "";
+    const initial = (user?.nome_completo || user?.username || "?").trim().charAt(0).toUpperCase() || "?";
+    if (user?.imagem_perfil_url) {
+      const img = document.createElement("img");
+      img.className = "user-avatar-img";
+      // A URL da foto é a mesma para todos (/usuarios/eu/imagem); o id evita que o cache de
+      // imagens da página mostre a foto da conta anterior depois de um logout.
+      const sep = user.imagem_perfil_url.includes("?") ? "&" : "?";
+      img.src = `${user.imagem_perfil_url}${sep}u=${encodeURIComponent(user.id ?? "")}`;
+      img.alt = "";
+      img.addEventListener("error", () => {
+        el.textContent = initial;
+      });
+      el.appendChild(img);
+    } else {
+      el.textContent = initial;
+    }
   }
 
   // --- Tema ---
   function initTheme() {
-    const btn = document.getElementById("theme-toggle");
+    const btn = $("theme-toggle");
     if (!btn) return;
     const syncLabel = () => {
       const dark = document.documentElement.dataset.theme === "dark";
@@ -102,116 +271,353 @@
     syncLabel();
   }
 
-  // --- Autenticação & Sessão ---
+  // --- Telas ---
+  const VIEW_IDS = {
+    boot: "view-boot",
+    unavailable: "view-unavailable",
+    auth: "view-auth",
+    dashboard: "view-dashboard",
+    summary: "view-summary",
+    profile: "view-profile",
+  };
+
+  function showView(name) {
+    for (const [key, id] of Object.entries(VIEW_IDS)) {
+      const el = $(id);
+      if (el) el.hidden = key !== name;
+    }
+    const loggedIn = ["dashboard", "summary", "profile"].includes(name);
+    const userControls = $("topbar-user-controls");
+    const appNav = $("app-nav");
+    if (userControls) userControls.hidden = !loggedIn;
+    if (appNav) appNav.hidden = !loggedIn;
+    if (!loggedIn) hideFeedback();
+  }
+
+  function showAuthView(message = "") {
+    showView("auth");
+    document.title = DEFAULT_TITLE;
+    const errEl = $("quick-login-error");
+    if (errEl) {
+      errEl.textContent = message;
+      errEl.hidden = !message;
+    }
+  }
+
+  function showUnavailable(message) {
+    showView("unavailable");
+    const text = $("unavailable-text");
+    if (text) text.textContent = message || NETWORK_ERROR;
+    $("unavailable-title")?.focus();
+  }
+
+  // --- Sessão ---
   async function checkSession() {
+    let res;
     try {
-      const res = await fetch("/auth/eu", { cache: "no-store" });
-      if (!res.ok) {
-        showAuthView();
-        return false;
-      }
-      state.user = await res.json();
-      showDashboardView();
-      return true;
+      res = await fetch("/auth/eu", { cache: "no-store", credentials: "same-origin" });
     } catch {
+      showUnavailable(NETWORK_ERROR);
+      return false;
+    }
+    if (res.status === 401) {
       showAuthView();
       return false;
     }
-  }
-
-  function showAuthView() {
-    const authSec = document.getElementById("view-auth");
-    const dashSec = document.getElementById("view-dashboard");
-    const userControls = document.getElementById("topbar-user-controls");
-    if (authSec) authSec.hidden = false;
-    if (dashSec) dashSec.hidden = true;
-    if (userControls) userControls.hidden = true;
-  }
-
-  function showDashboardView() {
-    const authSec = document.getElementById("view-auth");
-    const dashSec = document.getElementById("view-dashboard");
-    const userControls = document.getElementById("topbar-user-controls");
-    if (authSec) authSec.hidden = true;
-    if (dashSec) dashSec.hidden = false;
-    if (userControls) userControls.hidden = false;
-
-    const nameEl = document.getElementById("topbar-username");
-    const avatarEl = document.getElementById("topbar-avatar");
-    if (nameEl && state.user) {
-      nameEl.textContent = state.user.username;
+    if (!res.ok) {
+      showUnavailable(`O servidor não respondeu como esperado (erro ${res.status}). Tente novamente em instantes.`);
+      return false;
     }
-    if (avatarEl && state.user) {
-      if (state.user.imagem_perfil_url) {
-        avatarEl.innerHTML = `<img class="user-avatar" src="${state.user.imagem_perfil_url}" alt="">`;
-      } else {
-        avatarEl.textContent = (state.user.nome_completo || state.user.username || "?")[0].toUpperCase();
+    state.user = await res.json();
+    return true;
+  }
+
+  async function boot() {
+    showView("boot");
+    if (await checkSession()) startSession();
+  }
+
+  function startSession() {
+    renderUserControls();
+    state.view = null;
+    renderRoute({ initial: true });
+    loadFiles(0);
+    loadSummaries(0);
+  }
+
+  // Limpa tudo que é do usuário (estado, listas, telas e formulário) e volta para o login.
+  // Operações ainda em andamento comparam o objeto `state` e param quando ele muda.
+  function endSession({ message = "", clearRoute = false } = {}) {
+    for (const key of Object.keys(requestSeq)) requestSeq[key]++;
+    state = initialState();
+    renderFilesList();
+    renderSummariesList();
+    renderQuota(0, 500 * 1024 * 1024);
+    updateSelectionBar();
+    renderFilterChip();
+    setUploading(false);
+    $("dash-grid")?.setAttribute("aria-busy", "false");
+    resetDownloadButton();
+    for (const id of [
+      "summary-body", "summary-origins", "summary-title", "summary-date", "dash-feedback-text",
+      "profile-name", "profile-username", "profile-email", "profile-description", "profile-created",
+    ]) {
+      const el = $(id);
+      if (el) el.textContent = "";
+    }
+    renderUserControls();
+    renderAvatar($("profile-avatar"), null);
+    $("quick-login-form")?.reset();
+    if (clearRoute && location.hash) {
+      history.replaceState(null, "", location.pathname + location.search);
+    }
+    showAuthView(message);
+    if (message) announce(message, "alert");
+    $("quick-login-user")?.focus();
+  }
+
+  function renderUserControls() {
+    const user = state.user;
+    const nameEl = $("topbar-username");
+    if (nameEl) nameEl.textContent = user?.username || "";
+    $("topbar-profile-link")?.setAttribute("aria-label", user ? `${user.username}, meu perfil` : "Meu perfil");
+    renderAvatar($("topbar-avatar"), user);
+  }
+
+  async function login(e) {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const submitBtn = form.querySelector('button[type="submit"]');
+    const errEl = $("quick-login-error");
+    const loginValue = $("quick-login-user").value.trim();
+    const senha = $("quick-login-pass").value;
+    if (errEl) errEl.hidden = true;
+    if (submitBtn) submitBtn.disabled = true;
+
+    try {
+      const res = await fetch("/auth/login", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ login: loginValue, senha }),
+      });
+      if (!res.ok) {
+        throw new Error(await errorMessage(res, null, "Usuário ou senha inválidos."));
       }
+      state.user = await res.json();
+      form.reset(); // não deixa a senha no formulário
+      startSession();
+      // Leva o foco para o título da tela que abriu (o formulário sumiu).
+      document.querySelector("main:not([hidden]) h1[tabindex]")?.focus();
+    } catch (err) {
+      const msg = describeError(err, "Não foi possível entrar.");
+      if (errEl) {
+        errEl.textContent = msg;
+        errEl.hidden = false;
+      }
+      announce(msg, "alert");
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  }
+
+  async function logout() {
+    const btn = $("btn-logout");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await fetch("/auth/logout", { method: "POST", credentials: "same-origin" });
+      // 401: a sessão já tinha acabado no servidor; o resultado é o mesmo.
+      if (!res.ok && res.status !== 401) {
+        throw new Error(await errorMessage(res, null, "Não foi possível sair. Tente novamente."));
+      }
+    } catch (err) {
+      showFeedback(describeError(err, "Não foi possível sair. Tente novamente."), "error");
+      return;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+    endSession({ clearRoute: true });
+  }
+
+  // --- Rotas (#/arquivos, #/resumos, #/resumos/<id>, #/perfil) ---
+  function parseRoute() {
+    const path = location.hash.replace(/^#\/?/, "");
+    if (path === "perfil") return { view: "profile" };
+    const match = /^resumos\/([^/?#]+)$/.exec(path);
+    if (match) {
+      let id = match[1];
+      try {
+        id = decodeURIComponent(id);
+      } catch {
+        // mantém o texto como veio
+      }
+      return { view: "summary", id };
+    }
+    if (path === "resumos") return { view: "dashboard", section: "summaries" };
+    if (path === "arquivos") return { view: "dashboard", section: "files" };
+    return { view: "dashboard", section: null };
+  }
+
+  function updateNav(route) {
+    const active =
+      route.view === "profile"
+        ? "perfil"
+        : route.view === "summary" || route.section === "summaries"
+          ? "resumos"
+          : "arquivos";
+    for (const link of document.querySelectorAll("#app-nav [data-route]")) {
+      if (link.dataset.route === active) {
+        link.setAttribute("aria-current", "page");
+      } else {
+        link.removeAttribute("aria-current");
+      }
+    }
+  }
+
+  function renderRoute({ initial = false } = {}) {
+    if (!state.user) return;
+    const route = parseRoute();
+    const previous = state.view;
+    state.view = route.view;
+    if (route.view !== "summary") {
+      // Descarta um GET /resumos/{id} ainda pendente: ele não deve mexer na tela nova.
+      requestSeq.summary++;
+      state.activeSummary = null;
+    }
+
+    hideFeedback();
+    if (state.pendingFeedback) {
+      showFeedback(state.pendingFeedback.message, state.pendingFeedback.type);
+      state.pendingFeedback = null;
+    }
+
+    showView(route.view);
+    updateNav(route);
+
+    if (route.view === "dashboard") {
+      document.title = DEFAULT_TITLE;
+      if (previous && previous !== "dashboard") {
+        // Volta de outra tela: atualiza as listas (um resumo pode ter sido excluído).
+        loadFiles(state.filesOffset);
+        loadSummaries(state.summariesOffset);
+      }
+      if (route.section && !initial) {
+        focusHeading($(route.section === "files" ? "heading-files" : "heading-summaries"));
+      } else if (route.section) {
+        $(route.section === "files" ? "heading-files" : "heading-summaries")?.scrollIntoView({ block: "start" });
+      }
+    } else if (route.view === "summary") {
+      loadSummaryPage(route.id);
+    } else if (route.view === "profile") {
+      document.title = "Perfil | Resumos TCA";
+      renderProfile();
+      refreshProfile();
+      if (!initial) focusHeading($("profile-title"));
     }
   }
 
   // --- Arquivos PDF (Issue #17) ---
   async function loadFiles(offset = state.filesOffset) {
+    const seq = ++requestSeq.files;
     try {
-      const res = await fetch(`/arquivos?deslocamento=${offset}`, { cache: "no-store" });
-      if (res.status === 401) {
-        showAuthView();
-        return;
-      }
-      if (!res.ok) throw new Error("Não foi possível carregar os PDFs.");
+      const res = await apiFetch(`/arquivos?deslocamento=${offset}`, { cache: "no-store" });
+      if (seq !== requestSeq.files) return;
+      if (!res.ok) throw new Error(await errorMessage(res, null, "Não foi possível carregar os PDFs."));
       const data = await res.json();
-      state.filesOffset = offset;
-      state.files = data.arquivos || [];
-      state.filesTotal = data.total ?? 0;
+      if (seq !== requestSeq.files) return;
 
-      // Se a página atual ficou vazia após exclusão, volta uma página
-      if (state.files.length === 0 && offset > 0) {
+      // Se a página ficou vazia (exclusão), volta uma página.
+      if ((data.arquivos || []).length === 0 && offset > 0) {
         await loadFiles(Math.max(0, offset - PAGE_SIZE));
         return;
       }
 
+      state.filesOffset = offset;
+      state.files = data.arquivos || [];
+      state.filesTotal = data.total ?? 0;
       renderQuota(data.usado_bytes ?? 0, data.cota_bytes ?? 500 * 1024 * 1024);
       renderFilesList();
       updateSelectionBar();
     } catch (err) {
-      showFeedback(err.message || "Erro ao carregar a lista de arquivos.", "error");
+      if (err instanceof SessionExpiredError || seq !== requestSeq.files) return;
+      showFeedback(describeError(err, "Erro ao carregar a lista de PDFs."), "error");
     }
   }
 
   function renderQuota(usado, cota) {
-    const textEl = document.getElementById("quota-text");
-    const fillEl = document.getElementById("quota-fill");
+    const textEl = $("quota-text");
+    const fillEl = $("quota-fill");
+    const barEl = $("quota-bar");
     const pct = cota > 0 ? Math.min(100, (usado / cota) * 100) : 0;
     if (textEl) {
       textEl.textContent = `${formatBytes(usado)} de ${formatBytes(cota)} (${pct.toFixed(0)}%)`;
     }
+    if (barEl) barEl.setAttribute("aria-valuenow", pct.toFixed(0));
     if (fillEl) {
       fillEl.style.width = `${pct}%`;
       fillEl.classList.toggle("is-warning", pct >= 85);
     }
   }
 
+  function makeButton(label, className, onClick) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = className;
+    btn.textContent = label;
+    btn.addEventListener("click", onClick);
+    return btn;
+  }
+
+  // As listas são redesenhadas a cada mudança; guarda qual controle tinha o foco para
+  // devolvê-lo depois (ou ao primeiro controle habilitado da mesma linha).
+  function captureListFocus(listEl) {
+    const active = document.activeElement;
+    if (!listEl || !active || !listEl.contains(active)) return null;
+    return { key: active.dataset.focusKey || null, row: active.closest("[data-row]")?.dataset.row || null };
+  }
+
+  function restoreListFocus(listEl, saved, fallbackHeadingId) {
+    if (!saved || !listEl) return;
+    const byKey = saved.key && listEl.querySelector(`[data-focus-key="${CSS.escape(saved.key)}"]`);
+    if (byKey && !byKey.disabled) {
+      byKey.focus();
+      return;
+    }
+    const inRow =
+      saved.row &&
+      listEl.querySelector(`[data-row="${CSS.escape(saved.row)}"] :is(button, a, input):not(:disabled)`);
+    if (inRow) {
+      inRow.focus();
+      return;
+    }
+    $(fallbackHeadingId)?.focus({ preventScroll: true });
+  }
+
   function renderFilesList() {
-    const listEl = document.getElementById("files-list");
-    const metaEl = document.getElementById("files-total-meta");
-    const pageInfoEl = document.getElementById("files-page-info");
-    const prevBtn = document.getElementById("files-prev");
-    const nextBtn = document.getElementById("files-next");
+    const listEl = $("files-list");
+    const metaEl = $("files-total-meta");
+    const pageInfoEl = $("files-page-info");
+    const prevBtn = $("files-prev");
+    const nextBtn = $("files-next");
 
     if (metaEl) {
       metaEl.textContent = `${state.filesTotal} ${state.filesTotal === 1 ? "arquivo" : "arquivos"}`;
     }
-
     if (!listEl) return;
-    listEl.innerHTML = "";
+    const savedFocus = captureListFocus(listEl);
+    listEl.textContent = "";
 
     if (state.files.length === 0) {
-      listEl.innerHTML = `<li class="empty-state">Nenhum PDF enviado ainda. Envie um arquivo acima para começar.</li>`;
+      const empty = document.createElement("li");
+      empty.className = "empty-state";
+      empty.textContent = "Nenhum PDF enviado ainda. Envie um arquivo acima para começar.";
+      listEl.appendChild(empty);
     } else {
       for (const file of state.files) {
         const isSelected = state.selectedFiles.has(file.id);
         const li = document.createElement("li");
         li.className = `file-item${isSelected ? " is-selected" : ""}`;
+        li.dataset.row = file.id;
 
         const left = document.createElement("div");
         left.className = "file-left";
@@ -220,7 +626,9 @@
         checkbox.type = "checkbox";
         checkbox.className = "file-checkbox";
         checkbox.checked = isSelected;
+        checkbox.disabled = state.isGenerating;
         checkbox.setAttribute("aria-label", `Selecionar ${file.nome}`);
+        checkbox.dataset.focusKey = `${file.id}|selecionar`;
         checkbox.addEventListener("change", () => toggleFileSelection(file));
 
         const info = document.createElement("div");
@@ -229,30 +637,28 @@
         title.className = "item-title";
         title.title = file.nome;
         title.textContent = file.nome;
-
         const sub = document.createElement("div");
         sub.className = "item-sub";
         sub.textContent = `${formatBytes(file.tamanho_bytes)} · Enviado em ${formatDate(file.enviado_em)}`;
-
         info.append(title, sub);
         left.append(checkbox, info);
 
         const actions = document.createElement("div");
         actions.className = "item-actions";
 
-        const btnSummarize = document.createElement("button");
-        btnSummarize.type = "button";
-        btnSummarize.className = "btn btn-primary btn-sm";
-        btnSummarize.textContent = "Resumir";
+        const btnSummarize = makeButton("Resumir", "btn btn-primary btn-sm", () =>
+          generateSummary([file.id], { fromSelection: false, label: `o resumo de "${file.nome}"` }),
+        );
         btnSummarize.disabled = state.isGenerating;
-        btnSummarize.addEventListener("click", () => generateSingleSummary(file));
+        btnSummarize.setAttribute("aria-label", `Resumir ${file.nome}`);
+        btnSummarize.dataset.focusKey = `${file.id}|resumir`;
 
-        const btnFilter = document.createElement("button");
-        btnFilter.type = "button";
-        btnFilter.className = "btn btn-secondary btn-sm";
-        btnFilter.textContent = "Resumos";
-        btnFilter.title = "Filtrar resumos deste PDF";
-        btnFilter.addEventListener("click", () => filterSummariesByFile(file.id, file.nome));
+        const btnFilter = makeButton("Resumos", "btn btn-secondary btn-sm", () =>
+          filterSummariesByFile(file.id, file.nome),
+        );
+        btnFilter.title = "Ver os resumos deste PDF";
+        btnFilter.setAttribute("aria-label", `Resumos de ${file.nome}`);
+        btnFilter.dataset.focusKey = `${file.id}|filtrar`;
 
         const btnOpen = document.createElement("a");
         btnOpen.className = "btn btn-secondary btn-sm";
@@ -260,19 +666,20 @@
         btnOpen.target = "_blank";
         btnOpen.rel = "noopener";
         btnOpen.textContent = "Abrir";
-        btnOpen.style.textDecoration = "none";
+        btnOpen.setAttribute("aria-label", `Abrir ${file.nome} em nova aba`);
+        btnOpen.dataset.focusKey = `${file.id}|abrir`;
 
-        const btnDelete = document.createElement("button");
-        btnDelete.type = "button";
-        btnDelete.className = "btn btn-danger btn-sm";
-        btnDelete.textContent = "Excluir";
-        btnDelete.addEventListener("click", () => deleteFile(file));
+        const btnDelete = makeButton("Excluir", "btn btn-danger btn-sm", () => deleteFile(file));
+        btnDelete.setAttribute("aria-label", `Excluir ${file.nome}`);
+        btnDelete.dataset.focusKey = `${file.id}|excluir`;
 
         actions.append(btnSummarize, btnFilter, btnOpen, btnDelete);
         li.append(left, actions);
         listEl.appendChild(li);
       }
     }
+
+    restoreListFocus(listEl, savedFocus, "heading-files");
 
     const totalPages = Math.max(1, Math.ceil(state.filesTotal / PAGE_SIZE));
     const currentPage = Math.floor(state.filesOffset / PAGE_SIZE) + 1;
@@ -297,27 +704,62 @@
   }
 
   function updateSelectionBar() {
-    const bar = document.getElementById("selection-bar");
-    const label = document.getElementById("selection-count");
-    const genBtn = document.getElementById("btn-generate-integrated");
+    const bar = $("selection-bar");
+    const label = $("selection-count");
+    const genBtn = $("btn-generate-selection");
+    const clearBtn = $("btn-clear-selection");
     if (!bar || !label || !genBtn) return;
 
     const count = state.selectedFiles.size;
     bar.hidden = count === 0;
-    if (count > 0) {
-      const names = Array.from(state.selectedFiles.values()).join(", ");
-      label.textContent = `${count} ${count === 1 ? "PDF selecionado" : "PDFs selecionados"}: ${names}`;
-      genBtn.disabled = count < 2 || state.isGenerating;
-      genBtn.textContent = state.isGenerating
-        ? "Gerando resumo integrado..."
-        : count < 2
-          ? "Selecione mais 1 PDF para integrar"
-          : `Gerar resumo integrado (${count} PDFs)`;
+    if (clearBtn) clearBtn.disabled = state.isGenerating;
+    if (count === 0) return;
+
+    const names = Array.from(state.selectedFiles.values()).join(", ");
+    label.textContent = `${count} ${count === 1 ? "PDF selecionado" : "PDFs selecionados"}: ${names}`;
+    genBtn.disabled = state.isGenerating;
+    if (state.isGenerating) {
+      genBtn.textContent = "Gerando resumo...";
+    } else if (count === 1) {
+      genBtn.textContent = "Gerar resumo";
+    } else {
+      genBtn.textContent = `Gerar resumo integrado (${count} PDFs)`;
     }
   }
 
+  function setUploading(uploading, fileName = "") {
+    state.isUploading = uploading;
+    const dropzone = $("upload-dropzone");
+    const dropLabel = $("upload-status-text");
+    if (dropzone) {
+      dropzone.classList.toggle("is-busy", uploading);
+      dropzone.setAttribute("aria-disabled", String(uploading));
+      dropzone.setAttribute("aria-busy", String(uploading));
+    }
+    if (dropLabel) {
+      dropLabel.textContent = uploading
+        ? `Enviando "${fileName}"...`
+        : "Clique para escolher um PDF ou arraste aqui (até 50 MB)";
+    }
+    const shortcut = $("btn-upload-shortcut");
+    if (shortcut) shortcut.disabled = uploading;
+  }
+
+  function openFilePicker() {
+    if (state.isUploading) {
+      showFeedback("Aguarde o envio atual terminar antes de enviar outro PDF.", "error");
+      return;
+    }
+    $("pdf-file-input")?.click();
+  }
+
   async function uploadPdfFile(file) {
-    if (!file || state.isUploading) return;
+    if (!file) return;
+    if (state.isUploading) {
+      showFeedback("Aguarde o envio atual terminar antes de enviar outro PDF.", "error");
+      return;
+    }
+    const owner = state;
     hideFeedback();
 
     if (file.size === 0) {
@@ -329,47 +771,35 @@
       return;
     }
 
-    // Valida assinatura %PDF- nos primeiros 5 bytes antes de enviar
+    setUploading(true, file.name);
     try {
-      const headerBuf = await file.slice(0, 5).arrayBuffer();
-      const headerStr = new TextDecoder("ascii").decode(headerBuf);
-      if (headerStr !== "%PDF-") {
-        showFeedback("O arquivo selecionado não é um PDF válido.", "error");
-        return;
+      // Confere a assinatura %PDF- antes de enviar o arquivo inteiro.
+      try {
+        const header = new TextDecoder("ascii").decode(await file.slice(0, 5).arrayBuffer());
+        if (header !== "%PDF-") {
+          if (state === owner) showFeedback("O arquivo selecionado não é um PDF válido.", "error");
+          return;
+        }
+      } catch {
+        // deixa o servidor validar se a leitura local falhar
       }
-    } catch {
-      // deixa o servidor validar se falhar a leitura local
-    }
+      if (state !== owner) return;
 
-    state.isUploading = true;
-    const dropLabel = document.getElementById("upload-status-text");
-    if (dropLabel) dropLabel.textContent = `Enviando "${file.name}"...`;
-
-    try {
-      const url = `/arquivos?nome=${encodeURIComponent(file.name)}`;
-      const res = await fetch(url, {
+      const res = await apiFetch(`/arquivos?nome=${encodeURIComponent(file.name)}`, {
         method: "POST",
         headers: { "Content-Type": "application/pdf" },
         body: file,
       });
-      if (res.status === 401) {
-        showAuthView();
-        return;
-      }
-      if (!res.ok) {
-        const msg = await extractErrorMessage(res, "Falha ao enviar o PDF.");
-        throw new Error(msg);
-      }
+      if (!res.ok) throw new Error(await errorMessage(res, "upload", "Falha ao enviar o PDF."));
       const created = await res.json();
+      if (state !== owner) return;
       showFeedback(`PDF "${created.nome}" enviado com sucesso.`, "success");
       await loadFiles(0);
     } catch (err) {
-      showFeedback(err.message || "Erro ao enviar o PDF.", "error");
+      if (err instanceof SessionExpiredError || state !== owner) return;
+      showFeedback(describeError(err, "Erro ao enviar o PDF."), "error");
     } finally {
-      state.isUploading = false;
-      if (dropLabel) dropLabel.textContent = "Clique para escolher um PDF ou arraste aqui (até 50 MB)";
-      const input = document.getElementById("pdf-file-input");
-      if (input) input.value = "";
+      if (state === owner) setUploading(false);
     }
   }
 
@@ -377,18 +807,15 @@
     if (!window.confirm(`Excluir o PDF "${file.nome}"? Os resumos já gerados continuarão salvos.`)) {
       return;
     }
+    const owner = state;
     hideFeedback();
     try {
-      const res = await fetch(`/arquivos/${encodeURIComponent(file.id)}`, { method: "DELETE" });
-      if (res.status === 401) {
-        showAuthView();
-        return;
-      }
-      if (!res.ok && res.status !== 202) {
-        const msg = await extractErrorMessage(res, "Não foi possível excluir o PDF.");
-        throw new Error(msg);
-      }
+      const res = await apiFetch(`/arquivos/${encodeURIComponent(file.id)}`, { method: "DELETE" });
+      // 202: a exclusão do arquivo em disco termina em segundo plano.
+      if (!res.ok) throw new Error(await errorMessage(res, null, "Não foi possível excluir o PDF."));
+      if (state !== owner) return;
       state.selectedFiles.delete(file.id);
+      updateSelectionBar();
       if (state.filterFileId === file.id) {
         state.filterFileId = null;
         state.filterFileName = null;
@@ -396,134 +823,125 @@
       showFeedback(`PDF "${file.nome}" excluído.`, "success");
       await Promise.all([loadFiles(state.filesOffset), loadSummaries(0)]);
     } catch (err) {
-      showFeedback(err.message || "Erro ao excluir o PDF.", "error");
+      if (err instanceof SessionExpiredError || state !== owner) return;
+      showFeedback(describeError(err, "Erro ao excluir o PDF."), "error");
     }
   }
 
   // --- Resumos (Issue #18) ---
-  async function generateSingleSummary(file) {
-    if (state.isGenerating) return;
-    state.isGenerating = true;
+  function setGenerating(generating, message = null) {
+    state.isGenerating = generating;
+    state.generatingMessage = generating ? message : null;
     renderFilesList();
     updateSelectionBar();
-    showFeedback(`Gerando resumo de "${file.nome}" com o Gemini... isso pode levar alguns segundos.`, "info");
+    $("dash-grid")?.setAttribute("aria-busy", String(generating));
+  }
+
+  async function generateSummary(ids, { fromSelection, label }) {
+    if (state.isGenerating || ids.length === 0) return;
+    const owner = state;
+    const integrated = ids.length > 1;
+    const loadingMessage = `Gerando ${label} com o Gemini... isso pode levar alguns segundos.`;
+    setGenerating(true, loadingMessage);
+    showFeedback(loadingMessage, "loading");
 
     try {
-      const res = await fetch("/resumos/arquivo", {
+      const res = await apiFetch(integrated ? "/resumos/integrado" : "/resumos/arquivo", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ arquivo_id: file.id }),
+        body: JSON.stringify(integrated ? { arquivo_ids: ids } : { arquivo_id: ids[0] }),
       });
-      if (res.status === 401) {
-        showAuthView();
-        return;
-      }
       if (!res.ok) {
-        const msg = await extractErrorMessage(res, "Não foi possível gerar o resumo.");
-        throw new Error(msg);
+        throw new Error(
+          await errorMessage(
+            res,
+            "generate",
+            integrated ? "Não foi possível gerar o resumo integrado." : "Não foi possível gerar o resumo.",
+          ),
+        );
       }
       const resumo = await res.json();
-      hideFeedback();
-      openSummaryModal(resumo);
-      await loadSummaries(0);
+      if (state !== owner) return; // houve logout durante a geração
+      if (fromSelection) state.selectedFiles.clear();
+      setGenerating(false);
+      loadSummaries(0);
+      navigate(`#/resumos/${resumo.id}`);
     } catch (err) {
-      showFeedback(err.message || "Erro ao gerar o resumo.", "error");
+      if (err instanceof SessionExpiredError || state !== owner) return;
+      setGenerating(false);
+      showFeedback(describeError(err, "Erro ao gerar o resumo."), "error");
     } finally {
-      state.isGenerating = false;
-      renderFilesList();
-      updateSelectionBar();
+      if (state === owner && state.isGenerating) setGenerating(false);
     }
   }
 
-  async function generateIntegratedSummary() {
+  function generateFromSelection() {
     const ids = Array.from(state.selectedFiles.keys());
-    if (ids.length < 2 || state.isGenerating) return;
-
-    state.isGenerating = true;
-    renderFilesList();
-    updateSelectionBar();
-    showFeedback(`Gerando resumo integrado de ${ids.length} PDFs com o Gemini... aguarde alguns segundos.`, "info");
-
-    try {
-      const res = await fetch("/resumos/integrado", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ arquivo_ids: ids }),
-      });
-      if (res.status === 401) {
-        showAuthView();
-        return;
-      }
-      if (!res.ok) {
-        const msg = await extractErrorMessage(res, "Não foi possível gerar o resumo integrado.");
-        throw new Error(msg);
-      }
-      const resumo = await res.json();
-      state.selectedFiles.clear();
-      hideFeedback();
-      openSummaryModal(resumo);
-      await loadSummaries(0);
-    } catch (err) {
-      showFeedback(err.message || "Erro ao gerar o resumo integrado.", "error");
-    } finally {
-      state.isGenerating = false;
-      renderFilesList();
-      updateSelectionBar();
-    }
+    if (ids.length === 0) return;
+    const label =
+      ids.length === 1
+        ? `o resumo de "${state.selectedFiles.get(ids[0])}"`
+        : `o resumo integrado de ${ids.length} PDFs`;
+    generateSummary(ids, { fromSelection: true, label });
   }
 
   async function loadSummaries(offset = state.summariesOffset) {
+    const seq = ++requestSeq.summaries;
+    const filterId = state.filterFileId;
     try {
       const params = new URLSearchParams({ deslocamento: String(offset) });
-      if (state.filterFileId) {
-        params.set("arquivo_id", state.filterFileId);
-      }
-      const res = await fetch(`/resumos?${params.toString()}`, { cache: "no-store" });
-      if (res.status === 401) {
-        showAuthView();
-        return;
-      }
-      if (res.status === 404 && state.filterFileId) {
-        // PDF filtrado foi excluído: limpa o filtro e recarrega todos
-        state.filterFileId = null;
-        state.filterFileName = null;
+      if (filterId) params.set("arquivo_id", filterId);
+      const res = await apiFetch(`/resumos?${params.toString()}`, { cache: "no-store" });
+      if (seq !== requestSeq.summaries) return;
+
+      if (res.status === 404 && filterId) {
+        // O PDF do filtro foi excluído: remove o filtro e lista todos.
+        if (state.filterFileId === filterId) {
+          state.filterFileId = null;
+          state.filterFileName = null;
+        }
         await loadSummaries(0);
         return;
       }
-      if (!res.ok) throw new Error("Não foi possível carregar os resumos.");
+      if (!res.ok) throw new Error(await errorMessage(res, null, "Não foi possível carregar os resumos."));
 
       const data = await res.json();
-      state.summariesOffset = offset;
-      state.summaries = data.resumos || [];
-      state.summariesTotal = data.total ?? 0;
+      if (seq !== requestSeq.summaries) return;
 
-      if (state.summaries.length === 0 && offset > 0) {
+      if ((data.resumos || []).length === 0 && offset > 0) {
         await loadSummaries(Math.max(0, offset - PAGE_SIZE));
         return;
       }
 
+      state.summariesOffset = offset;
+      state.summaries = data.resumos || [];
+      state.summariesTotal = data.total ?? 0;
       renderFilterChip();
       renderSummariesList();
     } catch (err) {
-      showFeedback(err.message || "Erro ao carregar resumos.", "error");
+      if (err instanceof SessionExpiredError || seq !== requestSeq.summaries) return;
+      showFeedback(describeError(err, "Erro ao carregar os resumos."), "error");
     }
   }
 
   function filterSummariesByFile(fileId, fileName) {
     state.filterFileId = fileId;
     state.filterFileName = fileName;
+    renderFilterChip();
     loadSummaries(0);
+    focusHeading($("heading-summaries"));
   }
 
   function clearSummaryFilter() {
     state.filterFileId = null;
     state.filterFileName = null;
+    renderFilterChip();
     loadSummaries(0);
   }
 
   function renderFilterChip() {
-    const chip = document.getElementById("summaries-filter-chip");
-    const label = document.getElementById("summaries-filter-label");
+    const chip = $("summaries-filter-chip");
+    const label = $("summaries-filter-label");
     if (!chip || !label) return;
     if (state.filterFileId) {
       label.textContent = `Filtrando por: ${state.filterFileName}`;
@@ -533,86 +951,88 @@
     }
   }
 
+  function summaryTitle(resumo) {
+    const origens = resumo.origens || [];
+    return origens.length > 1
+      ? `Integrado (${origens.length}): ${origens.map((o) => o.nome).join(", ")}`
+      : origens[0]?.nome || "Resumo de documento";
+  }
+
   function renderSummariesList() {
-    const listEl = document.getElementById("summaries-list");
-    const metaEl = document.getElementById("summaries-total-meta");
-    const pageInfoEl = document.getElementById("summaries-page-info");
-    const prevBtn = document.getElementById("summaries-prev");
-    const nextBtn = document.getElementById("summaries-next");
+    const listEl = $("summaries-list");
+    const metaEl = $("summaries-total-meta");
+    const pageInfoEl = $("summaries-page-info");
+    const prevBtn = $("summaries-prev");
+    const nextBtn = $("summaries-next");
 
     if (metaEl) {
       metaEl.textContent = `${state.summariesTotal} ${state.summariesTotal === 1 ? "resumo" : "resumos"}`;
     }
-
     if (!listEl) return;
-    listEl.innerHTML = "";
+    const savedFocus = captureListFocus(listEl);
+    listEl.textContent = "";
 
     if (state.summaries.length === 0) {
-      listEl.innerHTML = `<li class="empty-state">${
-        state.filterFileId
-          ? "Nenhum resumo encontrado para este PDF."
-          : "Nenhum resumo gerado ainda. Selecione um ou mais PDFs ao lado."
-      }</li>`;
+      const empty = document.createElement("li");
+      empty.className = "empty-state";
+      empty.textContent = state.filterFileId
+        ? "Nenhum resumo encontrado para este PDF."
+        : "Nenhum resumo gerado ainda. Selecione um ou mais PDFs ao lado.";
+      listEl.appendChild(empty);
     } else {
       for (const resumo of state.summaries) {
-        const origens = resumo.origens || [];
-        const isIntegrado = origens.length > 1;
-        const titulo = isIntegrado
-          ? `Integrado (${origens.length}): ${origens.map((o) => o.nome).join(", ")}`
-          : origens[0]?.nome || "Resumo de documento";
+        const isIntegrado = (resumo.origens || []).length > 1;
+        const titulo = summaryTitle(resumo);
+        const href = `#/resumos/${encodeURIComponent(resumo.id)}`;
 
         const li = document.createElement("li");
         li.className = "summary-item";
+        li.dataset.row = resumo.id;
 
         const info = document.createElement("div");
         info.className = "item-info";
-
-        const titleEl = document.createElement("span");
-        titleEl.className = "item-title";
+        const titleEl = document.createElement("a");
+        titleEl.className = "item-title item-link";
+        titleEl.href = href;
         titleEl.title = titulo;
         titleEl.textContent = titulo;
 
         const sub = document.createElement("div");
         sub.className = "item-sub";
-
         const tipoBadge = document.createElement("span");
         tipoBadge.className = "badge";
         tipoBadge.textContent = isIntegrado ? "Integrado" : "Arquivo único";
         sub.appendChild(tipoBadge);
-
         if (resumo.entrada_truncada) {
           const truncBadge = document.createElement("span");
           truncBadge.className = "badge badge-warn";
-          truncBadge.textContent = "Trecho inicial";
+          truncBadge.textContent = "Resumo parcial";
           sub.appendChild(truncBadge);
         }
-
         const dateSpan = document.createElement("span");
         dateSpan.textContent = formatDate(resumo.criado_em);
         sub.appendChild(dateSpan);
-
         info.append(titleEl, sub);
 
         const actions = document.createElement("div");
         actions.className = "item-actions";
-
-        const btnRead = document.createElement("button");
-        btnRead.type = "button";
+        const btnRead = document.createElement("a");
         btnRead.className = "btn btn-primary btn-sm";
+        btnRead.href = href;
         btnRead.textContent = "Ler";
-        btnRead.addEventListener("click", () => openSummaryModal(resumo));
-
-        const btnDelete = document.createElement("button");
-        btnDelete.type = "button";
-        btnDelete.className = "btn btn-danger btn-sm";
-        btnDelete.textContent = "Excluir";
-        btnDelete.addEventListener("click", () => deleteSummary(resumo.id));
-
+        btnRead.setAttribute("aria-label", `Ler resumo: ${titulo}`);
+        btnRead.dataset.focusKey = `${resumo.id}|ler`;
+        const btnDelete = makeButton("Excluir", "btn btn-danger btn-sm", () => deleteSummary(resumo.id));
+        btnDelete.setAttribute("aria-label", `Excluir resumo: ${titulo}`);
+        btnDelete.dataset.focusKey = `${resumo.id}|excluir`;
         actions.append(btnRead, btnDelete);
+
         li.append(info, actions);
         listEl.appendChild(li);
       }
     }
+
+    restoreListFocus(listEl, savedFocus, "heading-summaries");
 
     const totalPages = Math.max(1, Math.ceil(state.summariesTotal / PAGE_SIZE));
     const currentPage = Math.floor(state.summariesOffset / PAGE_SIZE) + 1;
@@ -621,90 +1041,252 @@
     if (nextBtn) nextBtn.disabled = state.summariesOffset + PAGE_SIZE >= state.summariesTotal;
   }
 
-  function openSummaryModal(resumo) {
-    state.activeSummary = resumo;
-    const modal = document.getElementById("summary-modal");
-    const titleEl = document.getElementById("modal-summary-title");
-    const originsEl = document.getElementById("modal-summary-origins");
-    const bodyEl = document.getElementById("modal-summary-body");
-    const dateEl = document.getElementById("modal-summary-date");
-
-    if (!modal || !titleEl || !originsEl || !bodyEl) return;
-
-    const origens = resumo.origens || [];
-    const isIntegrado = origens.length > 1;
-    titleEl.textContent = isIntegrado
-      ? `Resumo Integrado (${origens.length} documentos)`
-      : origens[0]?.nome || "Resumo do Documento";
-
-    originsEl.innerHTML = "";
-    origens.forEach((orig, idx) => {
-      const chip = document.createElement("span");
-      chip.className = orig.arquivo_id ? "badge" : "badge badge-muted";
-      const prefix = isIntegrado ? `Doc ${idx + 1}: ` : "";
-      const suffix = orig.arquivo_id ? "" : " (PDF excluído)";
-      chip.textContent = `${prefix}${orig.nome}${suffix}`;
-      originsEl.appendChild(chip);
-    });
-
-    if (resumo.entrada_truncada) {
-      const warn = document.createElement("span");
-      warn.className = "badge badge-warn";
-      warn.textContent = "Documento longo: resumido pelo trecho inicial";
-      originsEl.appendChild(warn);
-    }
-
-    bodyEl.innerHTML = renderMarkdownSafe(resumo.conteudo);
-    if (dateEl) dateEl.textContent = `Gerado em ${formatDate(resumo.criado_em)}`;
-
-    modal.hidden = false;
-  }
-
-  function closeSummaryModal() {
-    const modal = document.getElementById("summary-modal");
-    if (modal) modal.hidden = true;
-    state.activeSummary = null;
-  }
-
   async function deleteSummary(resumoId) {
-    if (!window.confirm("Excluir este resumo permanentemente?")) return;
+    if (!window.confirm("Excluir este resumo permanentemente?")) return false;
+    const owner = state;
     hideFeedback();
     try {
-      const res = await fetch(`/resumos/${encodeURIComponent(resumoId)}`, { method: "DELETE" });
-      if (res.status === 401) {
-        showAuthView();
-        return;
+      const res = await apiFetch(`/resumos/${encodeURIComponent(resumoId)}`, { method: "DELETE" });
+      if (!res.ok && res.status !== 404) {
+        throw new Error(await errorMessage(res, null, "Não foi possível excluir o resumo."));
       }
-      if (!res.ok) {
-        const msg = await extractErrorMessage(res, "Não foi possível excluir o resumo.");
-        throw new Error(msg);
+      if (state !== owner) return false;
+      if (state.view === "summary") {
+        navigate("#/resumos", { message: "Resumo excluído.", type: "success" });
+      } else {
+        showFeedback("Resumo excluído.", "success");
+        await loadSummaries(state.summariesOffset);
       }
-      if (state.activeSummary?.id === resumoId) {
-        closeSummaryModal();
-      }
-      showFeedback("Resumo excluído.", "success");
-      await loadSummaries(state.summariesOffset);
+      return true;
     } catch (err) {
-      showFeedback(err.message || "Erro ao excluir o resumo.", "error");
+      if (!(err instanceof SessionExpiredError) && state === owner) {
+        showFeedback(describeError(err, "Erro ao excluir o resumo."), "error");
+      }
+      return false;
     }
   }
 
-  // --- Eventos iniciais ---
+  // --- Página do resumo (#/resumos/<id>) ---
+  function setSummaryPageState(status, message = "") {
+    const loading = $("summary-loading");
+    const error = $("summary-error");
+    const article = $("summary-article");
+    if (loading) loading.hidden = status !== "loading";
+    if (error) error.hidden = status !== "error";
+    if (article) article.hidden = status !== "ready";
+    if (status === "error") {
+      const text = $("summary-error-text");
+      if (text) text.textContent = message;
+      document.title = "Resumo não encontrado | Resumos TCA";
+      $("summary-error-title")?.focus();
+    }
+  }
+
+  async function loadSummaryPage(id) {
+    const seq = ++requestSeq.summary;
+    state.activeSummary = null;
+    document.title = "Resumo | Resumos TCA";
+    setSummaryPageState("loading");
+
+    if (!UUID_RE.test(id)) {
+      setSummaryPageState("error", "Resumo não encontrado. Confira o endereço ou volte à lista de resumos.");
+      announce("Resumo não encontrado.", "alert");
+      return;
+    }
+
+    try {
+      const res = await apiFetch(`/resumos/${encodeURIComponent(id)}`, { cache: "no-store" });
+      if (seq !== requestSeq.summary) return;
+      if (res.status === 404) {
+        setSummaryPageState("error", "Resumo não encontrado. Ele pode ter sido excluído.");
+        return;
+      }
+      if (!res.ok) throw new Error(await errorMessage(res, null, "Não foi possível carregar o resumo."));
+      const resumo = await res.json();
+      if (seq !== requestSeq.summary) return;
+      state.activeSummary = resumo;
+      renderSummaryPage(resumo);
+      setSummaryPageState("ready");
+      $("summary-title")?.focus({ preventScroll: true });
+      window.scrollTo({ top: 0 });
+    } catch (err) {
+      if (err instanceof SessionExpiredError || seq !== requestSeq.summary) return;
+      setSummaryPageState("error", describeError(err, "Não foi possível carregar o resumo."));
+    }
+  }
+
+  function renderSummaryPage(resumo) {
+    const origens = resumo.origens || [];
+    const isIntegrado = origens.length > 1;
+    const title = isIntegrado ? "Resumo integrado" : "Resumo";
+    document.title = `${title} | Resumos TCA`;
+
+    $("summary-kind").textContent = isIntegrado ? `RESUMO DE ${origens.length} PDFs` : "RESUMO DE 1 PDF";
+    $("summary-title").textContent = title;
+    $("summary-date").textContent = `Gerado em ${formatDate(resumo.criado_em)}`;
+    $("summary-partial").hidden = !resumo.entrada_truncada;
+
+    const list = $("summary-origins");
+    list.textContent = "";
+    for (const origem of origens) {
+      const li = document.createElement("li");
+      li.className = "origin-item";
+      const name = document.createElement("span");
+      name.className = "origin-name";
+      name.textContent = origem.nome;
+      li.appendChild(name);
+      if (origem.arquivo_id) {
+        const link = document.createElement("a");
+        link.className = "nav-link origin-link";
+        link.href = `/arquivos/${encodeURIComponent(origem.arquivo_id)}/pdf`;
+        link.target = "_blank";
+        link.rel = "noopener";
+        link.textContent = "Abrir PDF";
+        link.setAttribute("aria-label", `Abrir PDF ${origem.nome} em nova aba`);
+        li.appendChild(link);
+      } else {
+        const badge = document.createElement("span");
+        badge.className = "badge badge-muted";
+        badge.textContent = "PDF excluído";
+        li.appendChild(badge);
+      }
+      list.appendChild(li);
+    }
+
+    $("summary-body").innerHTML = renderMarkdownSafe(resumo.conteudo);
+  }
+
+  function filenameFromDisposition(header) {
+    if (!header) return null;
+    const star = /filename\*=(?:UTF-8'')?([^;]+)/i.exec(header);
+    if (star) {
+      try {
+        return decodeURIComponent(star[1].trim().replace(/^"|"$/g, ""));
+      } catch {
+        // cai para o filename simples
+      }
+    }
+    const plain = /filename="?([^";]+)"?/i.exec(header);
+    return plain ? plain[1].trim() : null;
+  }
+
+  function resetDownloadButton() {
+    const btn = $("summary-download-btn");
+    if (!btn) return;
+    btn.disabled = false;
+    btn.removeAttribute("aria-busy");
+    btn.textContent = "Baixar PDF";
+  }
+
+  async function downloadSummaryPdf() {
+    const resumo = state.activeSummary;
+    const btn = $("summary-download-btn");
+    if (!resumo || state.isDownloading) return;
+    const owner = state;
+    state.isDownloading = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.setAttribute("aria-busy", "true");
+      btn.textContent = "Gerando PDF...";
+    }
+    hideFeedback();
+    announce("Gerando o PDF do resumo...");
+    try {
+      const res = await apiFetch(`/resumos/${encodeURIComponent(resumo.id)}/pdf`, { cache: "no-store" });
+      if (!res.ok) throw new Error(await errorMessage(res, "download", "Não foi possível baixar o PDF."));
+      const blob = await res.blob();
+      if (state !== owner) return; // houve logout: não salva o PDF da conta anterior
+      const fileName =
+        filenameFromDisposition(res.headers.get("Content-Disposition")) || `resumo-${dateStamp(resumo.criado_em)}.pdf`;
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = fileName;
+      link.hidden = true;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      showFeedback(`Download de "${fileName}" iniciado.`, "success");
+    } catch (err) {
+      if (err instanceof SessionExpiredError || state !== owner) return;
+      showFeedback(describeError(err, "Erro ao baixar o PDF."), "error");
+    } finally {
+      if (state === owner) {
+        state.isDownloading = false;
+        resetDownloadButton();
+      }
+    }
+  }
+
+  async function copySummaryMarkdown() {
+    const text = state.activeSummary?.conteudo;
+    if (!text) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        // Fallback para páginas fora de contexto seguro (HTTP sem localhost).
+        const area = document.createElement("textarea");
+        area.value = text;
+        area.setAttribute("readonly", "");
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.appendChild(area);
+        area.select();
+        const ok = document.execCommand("copy");
+        area.remove();
+        if (!ok) throw new Error();
+      }
+      showFeedback("Texto em Markdown copiado para a área de transferência.", "success");
+    } catch {
+      showFeedback("Não foi possível copiar o texto.", "error");
+    }
+  }
+
+  // --- Perfil (#/perfil) ---
+  function renderProfile() {
+    const user = state.user;
+    if (!user) return;
+    renderAvatar($("profile-avatar"), user);
+    $("profile-name").textContent = user.nome_completo || "—";
+    $("profile-username").textContent = user.username || "—";
+    $("profile-email").textContent = user.email || "—";
+    $("profile-description").textContent = user.descricao || "Sem descrição.";
+    $("profile-created").textContent = formatDate(user.criado_em) || "—";
+  }
+
+  async function refreshProfile() {
+    const seq = ++requestSeq.profile;
+    try {
+      const res = await apiFetch("/auth/eu", { cache: "no-store" });
+      if (seq !== requestSeq.profile || !res.ok) return;
+      const user = await res.json();
+      if (seq !== requestSeq.profile || !state.user) return;
+      state.user = user;
+      renderUserControls();
+      if (state.view === "profile") renderProfile();
+    } catch {
+      // mantém os dados já exibidos
+    }
+  }
+
+  // --- Eventos ---
   function bindEvents() {
-    const dropzone = document.getElementById("upload-dropzone");
-    const fileInput = document.getElementById("pdf-file-input");
+    const dropzone = $("upload-dropzone");
+    const fileInput = $("pdf-file-input");
 
     if (dropzone && fileInput) {
-      dropzone.addEventListener("click", () => fileInput.click());
+      dropzone.addEventListener("click", openFilePicker);
       dropzone.addEventListener("keydown", (e) => {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
-          fileInput.click();
+          openFilePicker();
         }
       });
       dropzone.addEventListener("dragover", (e) => {
         e.preventDefault();
-        dropzone.classList.add("is-dragover");
+        if (!state.isUploading) dropzone.classList.add("is-dragover");
       });
       dropzone.addEventListener("dragleave", () => dropzone.classList.remove("is-dragover"));
       dropzone.addEventListener("drop", (e) => {
@@ -715,103 +1297,70 @@
       });
       fileInput.addEventListener("change", () => {
         const file = fileInput.files?.[0];
+        // Limpa o input já: assim escolher o mesmo arquivo de novo sempre dispara "change".
+        fileInput.value = "";
         if (file) uploadPdfFile(file);
       });
     }
 
-    document.getElementById("btn-generate-integrated")?.addEventListener("click", generateIntegratedSummary);
-    document.getElementById("btn-clear-selection")?.addEventListener("click", () => {
+    $("btn-upload-shortcut")?.addEventListener("click", openFilePicker);
+    $("btn-generate-selection")?.addEventListener("click", generateFromSelection);
+    $("btn-clear-selection")?.addEventListener("click", () => {
       state.selectedFiles.clear();
       renderFilesList();
       updateSelectionBar();
     });
 
-    document.getElementById("files-prev")?.addEventListener("click", () => {
-      loadFiles(Math.max(0, state.filesOffset - PAGE_SIZE));
-    });
-    document.getElementById("files-next")?.addEventListener("click", () => {
-      loadFiles(state.filesOffset + PAGE_SIZE);
-    });
+    $("files-prev")?.addEventListener("click", () => loadFiles(Math.max(0, state.filesOffset - PAGE_SIZE)));
+    $("files-next")?.addEventListener("click", () => loadFiles(state.filesOffset + PAGE_SIZE));
+    $("summaries-prev")?.addEventListener("click", () =>
+      loadSummaries(Math.max(0, state.summariesOffset - PAGE_SIZE)),
+    );
+    $("summaries-next")?.addEventListener("click", () => loadSummaries(state.summariesOffset + PAGE_SIZE));
+    $("btn-clear-filter")?.addEventListener("click", clearSummaryFilter);
 
-    document.getElementById("summaries-prev")?.addEventListener("click", () => {
-      loadSummaries(Math.max(0, state.summariesOffset - PAGE_SIZE));
-    });
-    document.getElementById("summaries-next")?.addEventListener("click", () => {
-      loadSummaries(state.summariesOffset + PAGE_SIZE);
-    });
-    document.getElementById("btn-clear-filter")?.addEventListener("click", clearSummaryFilter);
-
-    document.getElementById("modal-close-btn")?.addEventListener("click", closeSummaryModal);
-    document.getElementById("modal-delete-btn")?.addEventListener("click", () => {
+    $("summary-download-btn")?.addEventListener("click", downloadSummaryPdf);
+    $("summary-copy-btn")?.addEventListener("click", copySummaryMarkdown);
+    $("summary-delete-btn")?.addEventListener("click", () => {
       if (state.activeSummary) deleteSummary(state.activeSummary.id);
     });
-    document.getElementById("modal-copy-btn")?.addEventListener("click", async () => {
-      if (!state.activeSummary) return;
-      try {
-        await navigator.clipboard.writeText(state.activeSummary.conteudo);
-        showFeedback("Texto em Markdown copiado para a área de transferência.", "success");
-      } catch {
-        showFeedback("Não foi possível copiar o texto.", "error");
-      }
-    });
-    document.getElementById("summary-modal")?.addEventListener("click", (e) => {
-      if (e.target.id === "summary-modal") closeSummaryModal();
-    });
 
-    document.getElementById("dash-feedback-close")?.addEventListener("click", hideFeedback);
+    $("dash-feedback-close")?.addEventListener("click", hideFeedback);
+    $("quick-login-form")?.addEventListener("submit", login);
+    $("btn-logout")?.addEventListener("click", logout);
+    $("btn-retry")?.addEventListener("click", boot);
 
-    // Login rápido caso o usuário ainda não esteja autenticado
-    document.getElementById("quick-login-form")?.addEventListener("submit", async (e) => {
+    // Clicar no item do menu que já está ativo não dispara "hashchange": rola até a seção.
+    for (const link of document.querySelectorAll("#app-nav [data-route]")) {
+      link.addEventListener("click", () => {
+        if (link.getAttribute("href") === location.hash) setTimeout(() => renderRoute(), 0);
+      });
+    }
+
+    // O link "Pular para o conteúdo" não pode mudar a hash: ela é a rota da tela atual.
+    document.querySelector(".skip-link")?.addEventListener("click", (e) => {
       e.preventDefault();
-      const login = document.getElementById("quick-login-user").value.trim();
-      const senha = document.getElementById("quick-login-pass").value;
-      const errEl = document.getElementById("quick-login-error");
-      if (errEl) errEl.hidden = true;
-
-      try {
-        const res = await fetch("/auth/login", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ login, senha }),
-        });
-        if (!res.ok) {
-          const msg = await extractErrorMessage(res, "Usuário ou senha inválidos.");
-          throw new Error(msg);
-        }
-        state.user = await res.json();
-        showDashboardView();
-        await Promise.all([loadFiles(0), loadSummaries(0)]);
-      } catch (err) {
-        if (errEl) {
-          errEl.textContent = err.message;
-          errEl.hidden = false;
-        }
-      }
+      $("conteudo")?.focus();
     });
 
-    document.getElementById("btn-logout")?.addEventListener("click", async () => {
-      await fetch("/auth/logout", { method: "POST" });
-      state.user = null;
-      state.selectedFiles.clear();
-      showAuthView();
+    window.addEventListener("hashchange", () => {
+      // Só "#/..." (ou hash vazia) é rota; outros fragmentos não trocam de tela.
+      if (location.hash && !location.hash.startsWith("#/")) return;
+      renderRoute();
     });
   }
 
-  // Expõe pontos de entrada caso a tela de Login/Perfil do Anderson (#16) queira disparar o carregamento
+  // Ponto de entrada para a tela de login/cadastro da #16, quando ela for integrada.
   window.DashboardTCA = {
-    initAfterLogin: async (user) => {
-      state.user = user || state.user;
-      showDashboardView();
-      await Promise.all([loadFiles(0), loadSummaries(0)]);
+    initAfterLogin: (user) => {
+      if (user) state.user = user;
+      if (state.user) startSession();
     },
   };
 
-  document.addEventListener("DOMContentLoaded", async () => {
+  document.addEventListener("DOMContentLoaded", () => {
     initTheme();
     bindEvents();
-    const loggedIn = await checkSession();
-    if (loggedIn) {
-      await Promise.all([loadFiles(0), loadSummaries(0)]);
-    }
+    boot();
   });
 })();
