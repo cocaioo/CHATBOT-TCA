@@ -47,6 +47,8 @@ class Config(BaseSettings):
     resumo_max_blocos: int = Field(4, ge=1)
     # Teto de tokens de saída por bloco na fase Map (evita transcrever tabelas inteiras por 40+ s)
     resumo_map_max_tokens: int = Field(1024, ge=128)
+    # Timeout por tentativa de bloco na fase Map: evita que 1 chamada travada queime os 90 s inteiros
+    resumo_map_timeout_segundos: float = Field(25.0, gt=0)
     resumo_map_reduce_ativo: bool = True
     # Tempo máximo de extração, conferido entre as páginas; o que já foi lido é resumido
     resumo_extracao_max_segundos: float = 30

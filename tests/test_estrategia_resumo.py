@@ -265,8 +265,8 @@ async def test_roteamento_faixa_3_janela_quando_acima_do_limite_extracao(monkeyp
 
 @pytest.mark.parametrize(
     ("codigo", "mensagem"),
-    [(429, "RESOURCE_EXHAUSTED"), (503, "UNAVAILABLE")],
-    ids=["cota-429", "indisponivel-503"],
+    [(429, "RESOURCE_EXHAUSTED"), (503, "UNAVAILABLE"), (504, "DEADLINE_EXCEEDED")],
+    ids=["cota-429", "indisponivel-503", "deadline-504"],
 )
 async def test_fallback_automatico_para_janela_quando_map_recebe_429_ou_503(
     monkeypatch, codigo, mensagem
@@ -352,6 +352,60 @@ def test_reduce_sanitiza_prompt_injection_de_segunda_ordem():
     # Apenas os delimitadores colocados pela aplicação devem existir
     assert usuario.count("<documento>") == len(extratos)
     assert usuario.count("</documento>") == len(extratos)
+
+
+def test_empacotar_blocos_funde_ultimo_bloco_pequeno_quando_cabe():
+    # Simula o caso real de 75 páginas (237 mil chars / bloco 150 mil): evita criar 3º bloco minúsculo
+    paginas = [(i, f"Pagina {i}: " + ("palavra " * 12)) for i in range(1, 21)]
+    paginas.append((21, "Pagina final curta."))
+    doc = TextoExtraido(
+        texto="\n\n".join(t for _, t in paginas),
+        truncado=False,
+        paginas=21,
+        paginas_texto=paginas,
+    )
+    docs = [("artigo.pdf", doc)]
+    analises = preparar_analises(docs)
+    blocos = empacotar_blocos(docs, analises, tamanho_bloco=1_400, max_blocos=4)
+    assert blocos is not None
+    assert len(blocos) == 2
+    assert blocos[-1].segmentos[-1].pagina_fim == 21
+
+
+async def test_map_tenta_novamente_bloco_que_estoura_timeout_individual(monkeypatch):
+    monkeypatch.setattr(config, "resumo_max_caracteres", 600)
+    monkeypatch.setattr(config, "resumo_max_caracteres_extracao", 3_000)
+    monkeypatch.setattr(config, "resumo_bloco_caracteres", 900)
+    monkeypatch.setattr(config, "resumo_max_blocos", 4)
+    monkeypatch.setattr(config, "resumo_map_reduce_ativo", True)
+    monkeypatch.setattr(config, "resumo_map_timeout_segundos", 0.08)
+    monkeypatch.setattr(config, "llm_timeout_segundos", 20.0)
+
+    doc = _texto_multipagina(
+        6,
+        "Relatorio operacional detalhado sobre latencia e disponibilidade. " * 3,
+    )
+
+    class LLMComTravaPontual:
+        def __init__(self):
+            self.travou = False
+            self.chamadas = 0
+
+        async def gerar(self, mensagens, *, max_output_tokens=None):
+            self.chamadas += 1
+            if "ficha factual" in mensagens[0]["content"] and not self.travou:
+                self.travou = True
+                await asyncio.sleep(5)  # 1ª tentativa de um bloco trava; deve ser cancelada em 0,08s
+            if "extratos factuais estruturados" in mensagens[0]["content"]:
+                return "Resumo consolidado apos retry."
+            return "- Fato extraido com sucesso."
+
+    llm = LLMComTravaPontual()
+    conteudo, truncado = await _gerar_conteudo(llm, ["artigo.pdf"], [doc])
+    assert truncado is False
+    assert conteudo == "Resumo consolidado apos retry."
+    assert llm.travou is True
+    assert llm.chamadas >= 4  # 2 blocos + 1 retry + 1 reduce
 
 
 def test_analise_descricao_modo_janela():

@@ -81,6 +81,7 @@
 
       <!-- Carregamento inicial -->
       <section id="view-boot" class="state-card" role="status">
+        <span class="inline-loader" aria-hidden="true"></span>
         <p class="dash-subtitle">Carregando...</p>
       </section>
 
@@ -258,6 +259,7 @@
         <a class="back-link" href="#/resumos">← Voltar aos resumos</a>
 
         <div id="summary-loading" class="state-card" role="status">
+          <span class="inline-loader" aria-hidden="true"></span>
           <p class="dash-subtitle">Carregando resumo...</p>
         </div>
 
@@ -397,6 +399,21 @@
           </form>
         </section>
       </main>
+    </div>
+
+    <!-- Pop-up animado de carregamento (upload, geração de resumo e download em PDF) -->
+    <div id="loading-modal" class="loading-modal" role="dialog" aria-modal="true" aria-labelledby="loading-modal-title" aria-describedby="loading-modal-desc" aria-busy="true" hidden>
+      <div class="loading-modal-card">
+        <div class="loading-modal-visual" aria-hidden="true">
+          <span class="loading-ring"></span>
+        </div>
+        <h2 id="loading-modal-title" class="loading-modal-title">Processando...</h2>
+        <p id="loading-modal-desc" class="loading-modal-desc">Aguarde alguns instantes.</p>
+        <div class="loading-progress" aria-hidden="true">
+          <span class="loading-progress-bar"></span>
+        </div>
+        <p id="loading-modal-timer" class="loading-modal-timer">0s</p>
+      </div>
     </div>
   </div>
 </body>
