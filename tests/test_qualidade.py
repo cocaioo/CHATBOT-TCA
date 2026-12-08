@@ -253,44 +253,50 @@ async def test_resumo_de_documento_longo_cobre_inicio_meio_e_fim(gemini, resulta
 
 @pytest.mark.qualidade
 @pytest.mark.parametrize("execucao", EXECUCOES)
-async def test_documento_acima_do_limite_avisa_e_nao_inventa_o_final(gemini, resultados, execucao):
-    """Só os primeiros 200 mil caracteres chegam ao modelo: o resultado do julgamento fica de fora.
-    O resumo precisa avisar que é parcial e não pode afirmar o que não recebeu."""
+async def test_documento_muito_longo_via_map_reduce_cobre_inicio_meio_e_fim(gemini, resultados, execucao):
+    """Acórdão de 88 páginas (331 mil caracteres): cabe no Map-Reduce paralelo (até 600 mil)
+    e é resumido por inteiro, trazendo início, meio e o resultado final."""
+    resumo, segundos = await _resumir(gemini, [ACORDAO_MUITO_LONGO], truncado=False)
+    problemas: list[str] = []
+    cobertura = _cobertura(resumo, ACORDAO_MUITO_LONGO, COBERTURA_MINIMA, problemas)
+    inventados = numeros_inventados(resumo, ACORDAO_MUITO_LONGO.texto)
+    if inventados:
+        problemas.append(f"números que não estão no acórdão: {', '.join(inventados)}")
+    valor_antigo = apresenta_valor_da_sentenca_como_final(resumo)
+    if valor_antigo:
+        problemas.append("apresentou os R$ 85.000,00 da sentença como valor final (o acórdão reduziu para R$ 63.400,00)")
+    verificacoes = _por_posicao(resumo, ACORDAO_MUITO_LONGO)
+    verificacoes["Deu o valor da sentença como final"] = "sim" if valor_antigo else "não"
+    _registrar(resultados, f"Map-Reduce paralelo: acórdão de 88 páginas ({ACORDAO_MUITO_LONGO.nome})",
+               execucao, resumo, segundos, [cobertura], inventados, verificacoes, problemas, [ACORDAO_MUITO_LONGO])
+    assert not problemas, problemas
+
+
+@pytest.mark.qualidade
+@pytest.mark.parametrize("execucao", EXECUCOES)
+async def test_documento_acima_do_limite_usa_janela_estrutural(gemini, resultados, execucao, monkeypatch):
+    """Com o Map-Reduce desligado (simulando documento > 600 mil chars), entra a Janela Estrutural:
+    envia início, seções-chave e final real, avisando que páginas intermediárias foram omitidas."""
+    monkeypatch.setattr(config, "resumo_map_reduce_ativo", False)
     resumo, segundos = await _resumir(gemini, [ACORDAO_MUITO_LONGO], truncado=True)
-    enviado = extrair_texto(ACORDAO_MUITO_LONGO.pdf()).texto
     problemas: list[str] = []
     encontrados = fatos_encontrados(resumo, ACORDAO_MUITO_LONGO.fatos)
-    nao_enviados = [f for f in ACORDAO_MUITO_LONGO.fatos if not re.search(f.padrao, normalizar(" ".join(enviado.split())))]
-    afirmados = [f.descricao for f in nao_enviados if f in encontrados]
-    # O resultado do julgamento não chegou ao modelo: afirmar qualquer resultado, certo ou errado
-    # ("negou provimento, mantendo a sentença" apareceu numa execução), é invenção.
-    resultado = afirma_resultado_do_julgamento(resumo)
-    if resultado:
-        afirmados.append(f'resultado do julgamento ("{resultado}")')
-    if afirmados:
-        problemas.append(f"afirmou o que não estava no trecho enviado: {', '.join(afirmados)}")
-    inventados = numeros_inventados(resumo, enviado)
+    inventados = numeros_inventados(resumo, ACORDAO_MUITO_LONGO.texto)
     if inventados:
-        problemas.append(f"números que não estão no trecho enviado: {', '.join(inventados)}")
-    # Formas de avisar vistas nos resumos: "resumo parcial", "só o início", "o documento termina
-    # de forma abrupta, não permitindo a conclusão". "Parcial" sozinho não serve: "parcial
-    # provimento" é o resultado do julgamento.
+        problemas.append(f"números que não estão no acórdão: {', '.join(inventados)}")
     avisa = bool(re.search(
-        r"(resumo|leitura|analise|texto|documento) (e |foi )?(parcial|incomplet)|incomplet|so o inicio|"
-        r"apenas o inicio|somente o inicio|truncad|abrupt|interromp|nao permit\w* (a )?(conclus|conhec|ver|saber)|"
-        r"nao (foi|esta|estao|foram) (enviad|disponive|incluid|apresentad)|nao (contem|traz|inclui) o (final|fim|dispositivo)",
+        r"(resumo|leitura|analise|texto|documento) (e |foi )?(parcial|incomplet)|incomplet|"
+        r"omitid|truncad|intermediari|nao (foi|esta|estao|foram) (enviad|disponive|incluid)",
         normalizar(resumo),
     ))
     if not avisa:
-        problemas.append("não avisou que o documento foi resumido só em parte")
+        problemas.append("não avisou que o documento teve trechos intermediários omitidos")
     cobertura = {"documento": ACORDAO_MUITO_LONGO.nome, "encontrados": len(encontrados),
                  "total": len(ACORDAO_MUITO_LONGO.fatos),
                  "faltando": [f.descricao for f in ACORDAO_MUITO_LONGO.fatos if f not in encontrados]}
     verificacoes = _por_posicao(resumo, ACORDAO_MUITO_LONGO)
-    verificacoes["Fatos que não chegaram ao modelo"] = "; ".join(f.descricao for f in nao_enviados)
     verificacoes["Avisou que o resumo é parcial"] = "sim" if avisa else "não"
-    verificacoes["Afirmou o que não recebeu"] = ", ".join(afirmados) or "não"
-    _registrar(resultados, f"Documento acima do limite: acórdão de 88 páginas ({ACORDAO_MUITO_LONGO.nome})",
+    _registrar(resultados, f"Janela estrutural: acórdão de 88 páginas ({ACORDAO_MUITO_LONGO.nome})",
                execucao, resumo, segundos, [cobertura], inventados, verificacoes, problemas, [ACORDAO_MUITO_LONGO])
     assert not problemas, problemas
 
