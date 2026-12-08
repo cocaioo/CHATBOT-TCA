@@ -6,6 +6,9 @@ Google, pago com os créditos da API do Gemini da equipe. Enquanto as telas do d
 não ficam prontas, a interface é a própria API, usada pela documentação **Swagger**. Arquivos de
 infraestrutura (banco local e implantação no EC2) ficam em `infra/`.
 
+Os requisitos do projeto final e onde cada um está implementado estão em
+[`docs/requisitos-projeto-final.md`](docs/requisitos-projeto-final.md).
+
 O projeto reaproveitou a base do primeiro trabalho, um chatbot. O chat foi removido; o enunciado e
 as decisões daquele trabalho continuam em `docs/` como histórico (a escolha do modelo, por
 exemplo, está em `docs/elicitação dos requisitos.md`).
@@ -14,6 +17,9 @@ exemplo, está em `docs/elicitação dos requisitos.md`).
 
 A aplicação está publicada no AWS EC2. O uso é o mesmo descrito neste README, trocando
 `http://localhost:8001` pelo endereço público:
+
+> Em 07/12/2026 o servidor ainda rodava a versão do primeiro trabalho (o chat). Até a `dev` atual
+> ser publicada (issues #11 e #19), as rotas deste README não existem no endereço público.
 
 | O quê | Endereço |
 |---|---|
@@ -341,6 +347,15 @@ Todas são lidas do `.env` (ou de variáveis de ambiente).
 |---|---|---|
 | `DATABASE_URL` | `postgresql+asyncpg://chatbot:chatbot@localhost:5434/chatbot` | Conexão com o PostgreSQL |
 | `COOKIE_SECURE` | `true` | Envia o cookie só por HTTPS. Deixe `true` em produção |
+| `COOKIE_AUTH_NOME` | `sessao_usuario` | Nome do cookie de login |
+| `SESSAO_USUARIO_SEGUNDOS` | `604800` | Validade da sessão de login (7 dias) |
+| `HASH_SENHA_SIMULTANEOS` | `2` | Hashes de senha (Argon2) calculados ao mesmo tempo |
+| `DIRETORIO_DADOS` | `dados` | Pasta das imagens de perfil e dos PDFs. Precisa persistir entre implantações |
+| `IMAGEM_PERFIL_MAX_BYTES` | `2097152` | Tamanho máximo da imagem de perfil (2 MB) |
+| `PDF_MAX_BYTES` | `52428800` | Tamanho máximo de cada PDF (50 MB, RF-002) |
+| `COTA_USUARIO_BYTES` | `524288000` | Soma máxima dos PDFs de cada usuário (500 MB) |
+| `RESERVA_DISCO_BYTES` | `524288000` | Espaço livre mínimo no disco para aceitar envios (500 MB); abaixo disso, `507` |
+| `INTERVALO_LIMPEZA_SEGUNDOS` | `300` | Intervalo da rotina que apaga sessões expiradas e conclui exclusões pendentes de PDFs |
 | `LLM_PROVEDOR` | `gemini` | `gemini` ou `falso` (simulado, usado nos testes) |
 | `GEMINI_API_KEY` | vazio | Chave da API do Gemini (obrigatória com `gemini`) |
 | `LLM_MODELO` | `gemini-3.1-flash-lite` | Nome do modelo |

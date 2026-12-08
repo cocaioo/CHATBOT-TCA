@@ -1,3 +1,5 @@
+> **Histórico do primeiro trabalho (chatbot).** O chat foi removido do projeto. Os requisitos do projeto final estão em [`requisitos-projeto-final.md`](requisitos-projeto-final.md).
+
 Crie um chatbot (simplificado) onde a aplicação do chatbot deve permitir que vários usuários se conectem a aplicação e cada usuário faça perguntas genéricas para o chatbot de forma que  a aplicação reponderá a cada pergunta de cada usuário. Obs: você pode fazer o controle de cada sessão de usuário por um id único gerado no instante que o cliente http se conectar a aplicação servidora. Você pode usar qualquer modelo LLM a sua escolha e qualquer API de desenvolvimento.
 
 #### Funcionalidades Principais:

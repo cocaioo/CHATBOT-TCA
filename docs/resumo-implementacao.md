@@ -1,3 +1,5 @@
+> **Histórico do primeiro trabalho (chatbot).** O chat foi removido do projeto. Os requisitos do projeto final estão em [`requisitos-projeto-final.md`](requisitos-projeto-final.md).
+
 # Resumo da implementação — Chatbot TCA
 
 > Situação em **15/11/2026**, branch `dev`. Apresentação: **segunda-feira, 16/11**.
