@@ -26,6 +26,7 @@ from fpdf.enums import ResourceAccessPolicy
 FUSO = timezone(timedelta(hours=-3))
 CODIFICACAO = "windows-1252"
 AVISO_PARCIAL = "Resumo parcial: o material era longo e só o início do texto foi resumido."
+NOMES_DETALHAMENTO = {"breve": "Breve", "padrao": "Padrão", "detalhado": "Detalhado"}
 _EQUIVALENTES = str.maketrans({
     "≥": ">=", "≤": "<=", "≠": "!=", "≈": "~", "→": "->", "←": "<-", "⇒": "=>",
     "✓": "v", "✔": "v", "✗": "x", "✘": "x", " ": " ", " ": " ", " ": " ",
@@ -62,7 +63,23 @@ def _html_do_markdown(conteudo: str) -> str:
     )
 
 
-def gerar_pdf(conteudo: str, origens: list[str], criado_em: datetime, entrada_truncada: bool) -> bytes:
+def descricao_opcoes(detalhamento: str, relacionados: bool, integrado: bool) -> str:
+    """Ex.: "Detalhamento: Breve · Documentos relacionados"."""
+    texto = f"Detalhamento: {NOMES_DETALHAMENTO.get(detalhamento, detalhamento)}"
+    if integrado:
+        texto += " · Documentos relacionados" if relacionados else " · Documentos independentes"
+    return texto
+
+
+def gerar_pdf(
+    conteudo: str,
+    origens: list[str],
+    criado_em: datetime,
+    entrada_truncada: bool,
+    *,
+    detalhamento: str = "padrao",
+    relacionados: bool = False,
+) -> bytes:
     from fpdf.fonts import FontFace
 
     integrado = len(origens) > 1
@@ -82,6 +99,7 @@ def gerar_pdf(conteudo: str, origens: list[str], criado_em: datetime, entrada_tr
     pdf.set_text_color(90, 90, 90)
     data = no_fuso(criado_em)
     pdf.cell(0, 6, f"Gerado em {data:%d/%m/%Y às %H:%M}", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 6, descricao_opcoes(detalhamento, relacionados, integrado), new_x="LMARGIN", new_y="NEXT")
     rotulo = "Documentos de origem: " if integrado else "Documento de origem: "
     pdf.multi_cell(0, 5.5, _para_a_fonte(rotulo + "; ".join(origens)), new_x="LMARGIN", new_y="NEXT")
     pdf.set_text_color(0, 0, 0)

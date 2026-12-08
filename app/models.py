@@ -65,6 +65,11 @@ class Resumo(Base):
     conteudo: Mapped[str] = mapped_column(Text)
     # Verdadeiro se só o início do texto extraído coube no limite enviado ao modelo
     entrada_truncada: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    # Nível de detalhamento pedido: "breve", "padrao" ou "detalhado"
+    detalhamento: Mapped[str] = mapped_column(String(10), default="padrao", server_default="padrao")
+    # Resumo integrado de documentos que se relacionam (análise conjunta, por tema)
+    relacionados: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    # Data da geração do conteúdo atual: uma regeração a atualiza
     criado_em: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     origens: Mapped[list["ResumoArquivo"]] = relationship(

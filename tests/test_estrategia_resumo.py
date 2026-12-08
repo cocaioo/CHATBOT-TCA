@@ -411,3 +411,38 @@ async def test_map_tenta_novamente_bloco_que_estoura_timeout_individual(monkeypa
 def test_analise_descricao_modo_janela():
     a = analisar("Texto", paginas=120, truncado=True, modo_corte="janela")
     assert "início, seções-chave e final; páginas intermediárias omitidas" in a.descricao()
+
+
+@pytest.mark.parametrize(
+    ("faixa", "limite_extracao"), [("direta", 3_000), ("map-reduce", 4_000), ("janela", 1_000)]
+)
+async def test_documentos_relacionados_e_detalhamento_nas_tres_faixas(monkeypatch, faixa, limite_extracao):
+    monkeypatch.setattr(config, "resumo_max_caracteres", 600)
+    monkeypatch.setattr(config, "resumo_max_caracteres_extracao", limite_extracao)
+    monkeypatch.setattr(config, "resumo_bloco_caracteres", 550)
+    monkeypatch.setattr(config, "resumo_max_blocos", 4)
+    monkeypatch.setattr(config, "resumo_map_reduce_ativo", True)
+    if faixa == "direta":
+        docs = [
+            TextoExtraido(texto="Faturamento de janeiro: R$ 10 mil.", truncado=False, paginas=1),
+            TextoExtraido(texto="Faturamento de fevereiro: R$ 12 mil.", truncado=False, paginas=1),
+        ]
+    else:
+        docs = [_texto_multipagina(4, "Relatorio mensal do comercio: faturamento e estoque. " * 3) for _ in range(2)]
+        assert 1_000 < sum(len(d.texto) for d in docs) <= 4_000
+
+    llm = LLMGravador()
+    _, truncado = await _gerar_conteudo(
+        llm, ["janeiro.pdf", "fevereiro.pdf"], docs, detalhamento="breve", relacionados=True
+    )
+
+    # Direta e Janela: uma chamada. Map-Reduce: o prompt final é o do Reduce.
+    sistema, usuario = llm.recebidas[-1]
+    assert sistema["content"].startswith(rotas_resumos.PROMPT_INTEGRADO_RELACIONADOS)
+    assert "Seja breve" in usuario["content"]
+    if faixa == "map-reduce":
+        assert len(llm.recebidas) >= 3
+        assert sistema["content"] == rotas_resumos.PROMPT_INTEGRADO_RELACIONADOS + estrategia_resumo.ADENDO_REDUCE
+    else:
+        assert len(llm.recebidas) == 1
+    assert truncado is (faixa == "janela")
