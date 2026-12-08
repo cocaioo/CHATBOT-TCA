@@ -9,6 +9,10 @@
   // Mensagens usadas quando a resposta não traz um "detail" legível (por exemplo, uma página
   // de erro HTML do proxy no lugar do JSON da API).
   const STATUS_MESSAGES = {
+    auth: {
+      401: "Username/e-mail ou senha inválidos. Confira os dados e tente novamente.",
+      422: "Confira username/e-mail e senha; há dados ausentes ou inválidos.",
+    },
     upload: {
       400: "O envio foi interrompido. Tente novamente.",
       413: "O PDF ultrapassa o limite de 50 MB ou a sua cota de 500 MB.",
@@ -297,6 +301,7 @@
   function showAuthView(message = "") {
     showView("auth");
     document.title = DEFAULT_TITLE;
+    window.DashboardTCA?.showLogin?.();
     const errEl = $("quick-login-error");
     if (errEl) {
       errEl.textContent = message;
@@ -402,7 +407,7 @@
         body: JSON.stringify({ login: loginValue, senha }),
       });
       if (!res.ok) {
-        throw new Error(await errorMessage(res, null, "Usuário ou senha inválidos."));
+        throw new Error(await errorMessage(res, "auth", "Username ou senha inválidos."));
       }
       state.user = await res.json();
       form.reset(); // não deixa a senha no formulário
@@ -454,8 +459,7 @@
       return { view: "summary", id };
     }
     if (path === "resumos") return { view: "dashboard", section: "summaries" };
-    if (path === "arquivos") return { view: "dashboard", section: "files" };
-    return { view: "dashboard", section: null };
+    return { view: "dashboard", section: "files" };
   }
 
   function updateNav(route) {
@@ -496,6 +500,16 @@
 
     if (route.view === "dashboard") {
       document.title = DEFAULT_TITLE;
+      const showFiles = route.section === "files";
+      $("files-panel").hidden = !showFiles;
+      $("summaries-panel").hidden = showFiles;
+      $("dash-grid").classList.add("is-single-panel");
+      $("dash-title").textContent = showFiles ? "Meus arquivos" : "Meus resumos";
+      $("dash-subtitle").textContent = showFiles
+        ? "Envie e organize seus documentos PDF."
+        : "Acompanhe e consulte os resumos gerados.";
+      $("btn-upload-shortcut").hidden = !showFiles;
+      $("quota-card").hidden = !showFiles;
       if (previous && previous !== "dashboard") {
         // Volta de outra tela: atualiza as listas (um resumo pode ter sido excluído).
         loadFiles(state.filesOffset);
@@ -928,8 +942,8 @@
     state.filterFileId = fileId;
     state.filterFileName = fileName;
     renderFilterChip();
+    navigate("#/resumos");
     loadSummaries(0);
-    focusHeading($("heading-summaries"));
   }
 
   function clearSummaryFilter() {
@@ -977,7 +991,7 @@
       empty.className = "empty-state";
       empty.textContent = state.filterFileId
         ? "Nenhum resumo encontrado para este PDF."
-        : "Nenhum resumo gerado ainda. Selecione um ou mais PDFs ao lado.";
+        : "Nenhum resumo gerado ainda. Acesse Arquivos para selecionar PDFs.";
       listEl.appendChild(empty);
     } else {
       for (const resumo of state.summaries) {
@@ -1356,6 +1370,17 @@
       if (user) state.user = user;
       if (state.user) startSession();
     },
+    getUser: () => state.user,
+    updateUser: (user) => {
+      if (!user || !state.user) return;
+      state.user = user;
+      renderUserControls();
+      if (state.view === "profile") renderProfile();
+    },
+    expireSession: () => endSession({
+      message: "Sua sessão expirou. Entre novamente para continuar.",
+      clearRoute: true,
+    }),
   };
 
   document.addEventListener("DOMContentLoaded", () => {

@@ -130,8 +130,8 @@ O `.env` não é versionado: nunca coloque a chave em outro arquivo, nem a compa
 uvicorn app.main:app --port 8001
 ```
 
-Abra **http://localhost:8001/docs** para acessar o Swagger (a página inicial redireciona para ele
-até as telas do RF-006 ficarem prontas). Para parar, use `Ctrl+C`.
+Abra **http://localhost:8001** para acessar a aplicação. O Swagger continua disponível em
+**http://localhost:8001/docs**. Para parar, use `Ctrl+C`.
 
 O painel público em **http://localhost:8001/monitoramento** mostra CPU, memória, swap e disco,
 com atualização a cada cinco segundos. Os gráficos mantêm apenas as leituras desta página;
