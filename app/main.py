@@ -105,8 +105,7 @@ _STATIC_DIR = Path(__file__).parent / "static"
 
 @app.get("/", include_in_schema=False)
 async def inicio():
-    # Até as telas do dashboard (RF-006) ficarem prontas, a página inicial é o Swagger.
-    return RedirectResponse("/docs")
+    return FileResponse(_STATIC_DIR / "index.html", media_type="text/html")
 
 
 @app.get("/monitoramento", include_in_schema=False)
