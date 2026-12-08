@@ -350,6 +350,179 @@ a.btn {
   font-variant-numeric: tabular-nums;
 }
 
+/* Diálogo de opções do resumo (#33) */
+.options-dialog {
+  width: min(calc(100% - 32px), 440px);
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.16);
+}
+
+.options-dialog::backdrop {
+  background: rgba(24, 24, 22, 0.42);
+}
+
+[data-theme="dark"] .options-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.66);
+}
+
+.options-form {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 22px 22px 18px;
+}
+
+.options-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+}
+
+.options-subtitle {
+  margin: -12px 0 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.options-subtitle:empty {
+  display: none;
+}
+
+.options-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.options-group legend {
+  margin-bottom: 8px;
+  padding: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.option-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.option-card:hover {
+  background: var(--surface-hover);
+}
+
+.option-card:has(input:checked) {
+  border-color: var(--ink);
+  background: var(--surface-subtle);
+}
+
+.option-card input {
+  margin: 3px 0 0;
+  accent-color: var(--accent);
+}
+
+.option-card span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+}
+
+.option-card small {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.options-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.segmented {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.segmented label {
+  position: relative;
+  cursor: pointer;
+}
+
+.segmented label + label {
+  border-left: 1px solid var(--line-strong);
+}
+
+/* O rádio fica sobre o rótulo, invisível: continua acessível pelo teclado e leitores de tela */
+.segmented input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.segmented span {
+  display: block;
+  padding: 8px 6px;
+  text-align: center;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-soft);
+}
+
+.segmented label:hover span {
+  background: var(--surface-hover);
+}
+
+.segmented input:checked + span {
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.segmented input:focus-visible + span,
+.option-card:has(input:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: -3px;
+}
+
+.options-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.summary-option-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0 0;
+}
+
+.summary-option-chips:empty {
+  display: none;
+}
+
 /* Cabeçalho e Cota */
 .dash-header {
   display: flex;

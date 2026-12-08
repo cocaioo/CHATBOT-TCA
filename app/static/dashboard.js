@@ -31,6 +31,18 @@
       503: "O servidor está ocupado gerando outros PDFs. Tente novamente em instantes.",
     },
   };
+  STATUS_MESSAGES.regenerate = {
+    ...STATUS_MESSAGES.generate,
+    404: "Este resumo ou um dos PDFs de origem não existe mais.",
+    409: "Um dos PDFs de origem foi excluído; não é possível regerar este resumo.",
+  };
+
+  const DETAIL_LABELS = { breve: "Breve", padrao: "Padrão", detalhado: "Detalhado" };
+  const GENERATION_STAGES = [
+    { afterSeconds: 3, text: "Processando conteúdo com o Gemini..." },
+    { afterSeconds: 10, text: "Consolidando pontos principais, datas e valores..." },
+    { afterSeconds: 22, text: "Documento extenso — finalizando síntese completa..." },
+  ];
 
   function initialState() {
     return {
@@ -403,11 +415,17 @@
     updateSelectionBar();
     renderFilterChip();
     setUploading(false);
+    closeSummaryOptions();
     hideLoadingModal();
     $("dash-grid")?.setAttribute("aria-busy", "false");
+    const regenerateBtn = $("summary-regenerate-btn");
+    if (regenerateBtn) {
+      regenerateBtn.disabled = false;
+      regenerateBtn.textContent = "Regerar…";
+    }
     resetDownloadButton();
     for (const id of [
-      "summary-body", "summary-origins", "summary-title", "summary-date", "dash-feedback-text",
+      "summary-body", "summary-origins", "summary-title", "summary-date", "summary-option-chips", "dash-feedback-text",
       "profile-name", "profile-username", "profile-email", "profile-description", "profile-created",
     ]) {
       const el = $(id);
@@ -703,8 +721,12 @@
         const actions = document.createElement("div");
         actions.className = "item-actions";
 
-        const btnSummarize = makeButton("Resumir", "btn btn-primary btn-sm", () =>
-          generateSummary([file.id], { fromSelection: false, label: `o resumo de "${file.nome}"` }),
+        const btnSummarize = makeButton("Resumir…", "btn btn-primary btn-sm", () =>
+          generateSummary([file.id], {
+            fromSelection: false,
+            label: `o resumo de "${file.nome}"`,
+            subtitle: file.nome,
+          }),
         );
         btnSummarize.disabled = state.isGenerating;
         btnSummarize.setAttribute("aria-label", `Resumir ${file.nome}`);
@@ -773,15 +795,14 @@
     if (count === 0) return;
 
     const names = Array.from(state.selectedFiles.values()).join(", ");
-    label.textContent = `${count} ${count === 1 ? "PDF selecionado" : "PDFs selecionados"}: ${names}`;
+    // A seleção serve só ao resumo integrado: o resumo de um PDF é o "Resumir…" da linha.
+    label.textContent =
+      count === 1
+        ? `1 PDF selecionado: ${names}. Selecione mais PDFs para um resumo integrado.`
+        : `${count} PDFs selecionados: ${names}`;
+    genBtn.hidden = count < 2;
     genBtn.disabled = state.isGenerating;
-    if (state.isGenerating) {
-      genBtn.textContent = "Gerando resumo...";
-    } else if (count === 1) {
-      genBtn.textContent = "Gerar resumo";
-    } else {
-      genBtn.textContent = `Gerar resumo integrado (${count} PDFs)`;
-    }
+    genBtn.textContent = state.isGenerating ? "Gerando resumo..." : `Resumo integrado (${count} PDFs)…`;
   }
 
   function setUploading(uploading, fileName = "") {
@@ -899,30 +920,84 @@
     renderFilesList();
     updateSelectionBar();
     $("dash-grid")?.setAttribute("aria-busy", String(generating));
+    const regenerateBtn = $("summary-regenerate-btn");
+    if (regenerateBtn) {
+      regenerateBtn.disabled = generating;
+      regenerateBtn.textContent = generating ? "Regerando..." : "Regerar…";
+    }
   }
 
-  async function generateSummary(ids, { fromSelection, label }) {
+  // --- Diálogo de opções do resumo (#33) ---
+  // Resolve com { detalhamento, relacionados } ou null se o usuário cancelar.
+  function askSummaryOptions({ count, initial = {}, subtitle = "", confirmLabel = "Gerar", showOrderHint = true }) {
+    const dialog = $("summary-options");
+    const form = $("summary-options-form");
+    const integrated = count > 1;
+    const fallback = {
+      detalhamento: initial.detalhamento || "padrao",
+      relacionados: integrated && Boolean(initial.relacionados),
+    };
+    if (!dialog || !form || typeof dialog.showModal !== "function") return Promise.resolve(fallback);
+
+    $("summary-options-relation").hidden = !integrated;
+    $("summary-options-order-hint").hidden = !showOrderHint;
+    $("summary-options-subtitle").textContent = subtitle;
+    $("summary-options-confirm").textContent = confirmLabel;
+    form.elements.detalhamento.value = fallback.detalhamento;
+    form.elements.relacionados.value = fallback.relacionados ? "sim" : "nao";
+
+    return new Promise((resolve) => {
+      dialog.addEventListener(
+        "close",
+        () => {
+          if (dialog.returnValue !== "ok") {
+            resolve(null);
+            return;
+          }
+          resolve({
+            detalhamento: form.elements.detalhamento.value,
+            relacionados: integrated && form.elements.relacionados.value === "sim",
+          });
+        },
+        { once: true },
+      );
+      dialog.returnValue = "";
+      dialog.showModal();
+      const firstGroup = integrated ? "relacionados" : "detalhamento";
+      form.querySelector(`input[name="${firstGroup}"]:checked`)?.focus();
+    });
+  }
+
+  function closeSummaryOptions() {
+    const dialog = $("summary-options");
+    if (dialog?.open) dialog.close("");
+  }
+
+  async function generateSummary(ids, { fromSelection, label, subtitle }) {
     if (state.isGenerating || ids.length === 0) return;
     const owner = state;
     const integrated = ids.length > 1;
+    const options = await askSummaryOptions({ count: ids.length, subtitle });
+    if (!options || state !== owner || state.isGenerating) return;
+
     const loadingMessage = `Gerando ${label} com o Gemini... isso pode levar alguns segundos.`;
     setGenerating(true, loadingMessage);
     showFeedback(loadingMessage, "loading");
     showLoadingModal({
       title: integrated ? "Gerando resumo integrado" : "Gerando resumo",
       description: "Extraindo texto e analisando a estrutura do documento...",
-      stages: [
-        { afterSeconds: 3, text: "Processando conteúdo com o Gemini..." },
-        { afterSeconds: 10, text: "Consolidando pontos principais, datas e valores..." },
-        { afterSeconds: 22, text: "Documento extenso — finalizando síntese completa..." },
-      ],
+      stages: GENERATION_STAGES,
     });
 
     try {
       const res = await apiFetch(integrated ? "/resumos/integrado" : "/resumos/arquivo", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(integrated ? { arquivo_ids: ids } : { arquivo_id: ids[0] }),
+        body: JSON.stringify(
+          integrated
+            ? { arquivo_ids: ids, detalhamento: options.detalhamento, relacionados: options.relacionados }
+            : { arquivo_id: ids[0], detalhamento: options.detalhamento },
+        ),
       });
       if (!res.ok) {
         throw new Error(
@@ -953,12 +1028,65 @@
 
   function generateFromSelection() {
     const ids = Array.from(state.selectedFiles.keys());
-    if (ids.length === 0) return;
-    const label =
-      ids.length === 1
-        ? `o resumo de "${state.selectedFiles.get(ids[0])}"`
-        : `o resumo integrado de ${ids.length} PDFs`;
-    generateSummary(ids, { fromSelection: true, label });
+    if (ids.length < 2) return; // um PDF só: "Resumir…" na linha do arquivo
+    generateSummary(ids, {
+      fromSelection: true,
+      label: `o resumo integrado de ${ids.length} PDFs`,
+      subtitle: `${ids.length} PDFs, nesta ordem: ${Array.from(state.selectedFiles.values()).join(", ")}`,
+    });
+  }
+
+  async function regenerateSummary() {
+    const resumo = state.activeSummary;
+    if (!resumo || state.isGenerating) return;
+    const owner = state;
+    const count = (resumo.origens || []).length;
+    const options = await askSummaryOptions({
+      count,
+      initial: { detalhamento: resumo.detalhamento, relacionados: resumo.relacionados },
+      subtitle: "A nova versão substitui o resumo atual.",
+      confirmLabel: "Regerar",
+      showOrderHint: false,
+    });
+    if (!options || state !== owner || state.isGenerating || state.activeSummary?.id !== resumo.id) return;
+
+    const loadingMessage = "Regerando o resumo com o Gemini... isso pode levar alguns segundos.";
+    setGenerating(true, loadingMessage);
+    showFeedback(loadingMessage, "loading");
+    showLoadingModal({
+      title: "Regerando resumo",
+      description: "Extraindo texto e analisando a estrutura do documento...",
+      stages: GENERATION_STAGES,
+    });
+    try {
+      const res = await apiFetch(`/resumos/${encodeURIComponent(resumo.id)}/regerar`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          count > 1 ? options : { detalhamento: options.detalhamento },
+        ),
+      });
+      if (!res.ok) throw new Error(await errorMessage(res, "regenerate", "Não foi possível regerar o resumo."));
+      const novo = await res.json();
+      if (state !== owner) return;
+      setGenerating(false);
+      if (state.activeSummary?.id === novo.id) {
+        state.activeSummary = novo;
+        renderSummaryPage(novo);
+        $("summary-title")?.focus({ preventScroll: true });
+      }
+      showFeedback("Resumo regerado com as novas opções.", "success");
+      loadSummaries(0);
+    } catch (err) {
+      if (err instanceof SessionExpiredError || state !== owner) return;
+      setGenerating(false);
+      showFeedback(describeError(err, "Erro ao regerar o resumo."), "error");
+    } finally {
+      if (state === owner) {
+        if (state.isGenerating) setGenerating(false);
+        hideLoadingModal();
+      }
+    }
   }
 
   async function loadSummaries(offset = state.summariesOffset) {
@@ -1202,6 +1330,17 @@
     $("summary-date").textContent = `Gerado em ${formatDate(resumo.criado_em)}`;
     $("summary-partial").hidden = !resumo.entrada_truncada;
 
+    const chips = $("summary-option-chips");
+    chips.textContent = "";
+    const chipTexts = [`Detalhamento: ${DETAIL_LABELS[resumo.detalhamento] || "Padrão"}`];
+    if (isIntegrado) chipTexts.push(resumo.relacionados ? "Documentos relacionados" : "Documentos independentes");
+    for (const text of chipTexts) {
+      const chip = document.createElement("span");
+      chip.className = "badge";
+      chip.textContent = text;
+      chips.appendChild(chip);
+    }
+
     const list = $("summary-origins");
     list.textContent = "";
     for (const origem of origens) {
@@ -1401,6 +1540,8 @@
     $("btn-clear-filter")?.addEventListener("click", clearSummaryFilter);
 
     $("summary-download-btn")?.addEventListener("click", downloadSummaryPdf);
+    $("summary-regenerate-btn")?.addEventListener("click", regenerateSummary);
+    $("summary-options-cancel")?.addEventListener("click", closeSummaryOptions);
     $("summary-copy-btn")?.addEventListener("click", copySummaryMarkdown);
     $("summary-delete-btn")?.addEventListener("click", () => {
       if (state.activeSummary) deleteSummary(state.activeSummary.id);

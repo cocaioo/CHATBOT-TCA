@@ -214,7 +214,7 @@
               <span id="selection-count" aria-live="polite"></span>
               <div class="selection-actions">
                 <button class="btn btn-secondary btn-sm" id="btn-clear-selection" type="button">Limpar</button>
-                <button class="btn btn-primary btn-sm" id="btn-generate-selection" type="button">Gerar resumo</button>
+                <button class="btn btn-primary btn-sm" id="btn-generate-selection" type="button" hidden>Resumo integrado…</button>
               </div>
             </div>
 
@@ -276,9 +276,11 @@
               <p class="eyebrow" id="summary-kind">RESUMO</p>
               <h1 id="summary-title" tabindex="-1">Resumo</h1>
               <p class="dash-subtitle" id="summary-date"></p>
+              <p class="summary-option-chips" id="summary-option-chips"></p>
             </div>
             <div class="summary-actions">
               <button class="btn btn-primary" id="summary-download-btn" type="button">Baixar PDF</button>
+              <button class="btn btn-secondary" id="summary-regenerate-btn" type="button">Regerar…</button>
               <button class="btn btn-secondary" id="summary-copy-btn" type="button">Copiar Markdown</button>
               <button class="btn btn-danger" id="summary-delete-btn" type="button">Excluir</button>
             </div>
@@ -402,6 +404,47 @@
     </div>
 
     <!-- Pop-up animado de carregamento (upload, geração de resumo e download em PDF) -->
+    <!-- Opções do resumo (#33): usado por "Resumir…", "Resumo integrado…" e "Regerar…" -->
+    <dialog id="summary-options" class="options-dialog" aria-labelledby="summary-options-title" aria-describedby="summary-options-subtitle">
+      <form method="dialog" id="summary-options-form" class="options-form">
+        <h2 id="summary-options-title" class="options-title">Opções do resumo</h2>
+        <p id="summary-options-subtitle" class="options-subtitle"></p>
+
+        <fieldset class="options-group" id="summary-options-relation">
+          <legend>Como os documentos se relacionam?</legend>
+          <label class="option-card">
+            <input type="radio" name="relacionados" value="nao" checked>
+            <span>
+              <strong>Independentes</strong>
+              <small>Uma seção por documento e uma comparação entre eles.</small>
+            </span>
+          </label>
+          <label class="option-card">
+            <input type="radio" name="relacionados" value="sim">
+            <span>
+              <strong>Relacionados</strong>
+              <small>Análise conjunta, por tema e pela evolução entre eles (ex.: relatórios do mesmo comércio em meses diferentes).</small>
+            </span>
+          </label>
+          <p class="options-hint" id="summary-options-order-hint">A ordem de seleção é a ordem do resumo: para relatórios de períodos, selecione do mais antigo ao mais recente.</p>
+        </fieldset>
+
+        <fieldset class="options-group">
+          <legend>Nível de detalhamento</legend>
+          <div class="segmented">
+            <label><input type="radio" name="detalhamento" value="breve"><span>Breve</span></label>
+            <label><input type="radio" name="detalhamento" value="padrao" checked><span>Padrão</span></label>
+            <label><input type="radio" name="detalhamento" value="detalhado"><span>Detalhado</span></label>
+          </div>
+        </fieldset>
+
+        <div class="options-actions">
+          <button class="btn btn-secondary" type="button" id="summary-options-cancel">Cancelar</button>
+          <button class="btn btn-primary" type="submit" value="ok" id="summary-options-confirm">Gerar</button>
+        </div>
+      </form>
+    </dialog>
+
     <div id="loading-modal" class="loading-modal" role="dialog" aria-modal="true" aria-labelledby="loading-modal-title" aria-describedby="loading-modal-desc" aria-busy="true" hidden>
       <div class="loading-modal-card">
         <div class="loading-modal-visual" aria-hidden="true">

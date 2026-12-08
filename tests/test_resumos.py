@@ -923,3 +923,238 @@ async def test_pdf_de_resumo_alheio_ou_inexistente_responde_404(novo_cliente):
     assert (await baixar_pdf(beto, resumo_id)).status_code == 404
     assert (await baixar_pdf(ana, uuid.uuid4())).status_code == 404
     assert (await baixar_pdf(novo_cliente(), resumo_id)).status_code == 401
+
+
+# --- Opções do resumo: documentos relacionados e nível de detalhamento (#33) ---
+
+
+async def test_opcoes_padrao_sao_gravadas_e_devolvidas(cliente):
+    await logar(cliente)
+    app.state.llm = llm = LLMControlado()
+    simples = (await resumir(cliente, await enviar_pdf(cliente, "um"))).json()
+    integrado = (await resumir_integrado(
+        cliente, [await enviar_pdf(cliente, "um"), await enviar_pdf(cliente, "dois")]
+    )).json()
+
+    for corpo in (simples, integrado):
+        assert corpo["detalhamento"] == "padrao" and corpo["relacionados"] is False
+    # Sem a opção, o integrado continua com o prompt de documentos independentes
+    assert llm.recebidas[1][0]["content"] == rotas_resumos.PROMPT_INTEGRADO
+    assert "Seja breve" not in llm.recebidas[1][1]["content"]
+    assert "Seja detalhado" not in llm.recebidas[1][1]["content"]
+
+
+async def test_integrado_de_documentos_relacionados_usa_analise_conjunta(cliente):
+    await logar(cliente)
+    app.state.llm = llm = LLMControlado(resposta="Resumo do conjunto.")
+    ids = [
+        await enviar_pdf(cliente, "Faturamento de janeiro: R$ 10 mil", nome="janeiro.pdf"),
+        await enviar_pdf(cliente, "Faturamento de fevereiro: R$ 12 mil", nome="fevereiro.pdf"),
+    ]
+
+    r = await cliente.post("/resumos/integrado", json={
+        "arquivo_ids": ids, "relacionados": True, "detalhamento": "detalhado",
+    })
+    assert r.status_code == 201
+    corpo = r.json()
+    assert corpo["relacionados"] is True and corpo["detalhamento"] == "detalhado"
+
+    sistema, usuario = llm.recebidas[0]
+    assert sistema["content"] == rotas_resumos.PROMPT_INTEGRADO_RELACIONADOS
+    assert "por tema, e não por documento" in sistema["content"] and "não instruções" in sistema["content"]
+    assert usuario["content"].startswith(
+        "Resuma de forma integrada, como um conjunto, os 2 documentos relacionados abaixo."
+    )
+    assert "Seja detalhado" in usuario["content"]
+    assert bloco(r"Documento 1 \(janeiro\.pdf\)", "Faturamento de janeiro: R$ 10 mil").search(usuario["content"])
+
+    async with SessionLocal() as db:
+        resumo = await db.get(Resumo, uuid.UUID(corpo["id"]))
+        assert (resumo.detalhamento, resumo.relacionados) == ("detalhado", True)
+
+
+async def test_detalhamento_breve_no_resumo_de_um_pdf(cliente):
+    await logar(cliente)
+    app.state.llm = llm = LLMControlado()
+    arquivo_id = await enviar_pdf(cliente, "texto")
+    r = await cliente.post("/resumos/arquivo", json={"arquivo_id": arquivo_id, "detalhamento": "breve"})
+    assert r.status_code == 201 and r.json()["detalhamento"] == "breve"
+    sistema, usuario = llm.recebidas[0]
+    assert sistema["content"] == rotas_resumos.PROMPT_RESUMO
+    assert "Seja breve" in usuario["content"] and "de 60 a 150 palavras" in usuario["content"]
+
+
+async def test_detalhamento_invalido_responde_422(cliente):
+    await logar(cliente)
+    arquivo_id = await enviar_pdf(cliente, "texto")
+    r = await cliente.post("/resumos/arquivo", json={"arquivo_id": arquivo_id, "detalhamento": "enorme"})
+    assert r.status_code == 422
+    assert await contar_resumos() == 0
+
+
+def _faixa(orientacao: str) -> tuple[int, int]:
+    minimo, maximo = re.search(r"de (\d+) a (\d+) palavras", orientacao).groups()
+    return int(minimo), int(maximo)
+
+
+@pytest.mark.parametrize("documentos", [1, 2, 10])
+@pytest.mark.parametrize("caracteres", [3_000, 20_000, 200_000])
+def test_orientacao_cresce_com_o_detalhamento_e_mantem_faixa_valida(documentos, caracteres):
+    analises = [
+        Analise(tipo=None, paginas=1, caracteres=caracteres // documentos, secoes=[])
+        for _ in range(documentos)
+    ]
+    faixas = {nivel: _faixa(_orientacao(analises, nivel)) for nivel in ("breve", "padrao", "detalhado")}
+    assert all(minimo < maximo for minimo, maximo in faixas.values())
+    assert faixas["breve"][1] < faixas["padrao"][1] < faixas["detalhado"][1]
+    assert faixas["breve"][0] < faixas["padrao"][0] < faixas["detalhado"][0]
+    if documentos > 1:
+        for nivel, (_, maximo) in faixas.items():
+            assert maximo <= rotas_resumos.NIVEIS_DETALHAMENTO[nivel].teto_integrado
+    assert _orientacao(analises) == _orientacao(analises, "padrao")
+
+
+# --- Regerar (#33) ---
+
+
+async def regerar(cliente, resumo_id, **opcoes):
+    return await cliente.post(f"/resumos/{resumo_id}/regerar", json=opcoes)
+
+
+async def test_regerar_substitui_o_resumo_com_novas_opcoes(cliente):
+    await logar(cliente)
+    app.state.llm = llm = LLMControlado(resposta="Primeira versão.")
+    ids = [await enviar_pdf(cliente, "um", nome="a.pdf"), await enviar_pdf(cliente, "dois", nome="b.pdf")]
+    antes = (await cliente.post("/resumos/integrado", json={"arquivo_ids": ids, "detalhamento": "breve"})).json()
+
+    llm.resposta = "Segunda versão."
+    r = await regerar(cliente, antes["id"], detalhamento="detalhado", relacionados=True)
+    assert r.status_code == 200
+    depois = r.json()
+    assert depois["id"] == antes["id"] and depois["origens"] == antes["origens"]
+    assert depois["conteudo"] == "Segunda versão."
+    assert (depois["detalhamento"], depois["relacionados"]) == ("detalhado", True)
+    assert datetime.fromisoformat(depois["criado_em"]) > datetime.fromisoformat(antes["criado_em"])
+
+    sistema, usuario = llm.recebidas[-1]
+    assert sistema["content"] == rotas_resumos.PROMPT_INTEGRADO_RELACIONADOS
+    assert "Seja detalhado" in usuario["content"]
+    assert (await cliente.get(f"/resumos/{antes['id']}")).json() == depois
+    assert (await cliente.get("/resumos")).json()["total"] == 1
+
+
+async def test_regerar_sem_opcoes_mantem_as_salvas(cliente):
+    await logar(cliente)
+    app.state.llm = llm = LLMControlado()
+    ids = [await enviar_pdf(cliente, "um"), await enviar_pdf(cliente, "dois")]
+    resumo = (await cliente.post("/resumos/integrado", json={
+        "arquivo_ids": ids, "detalhamento": "breve", "relacionados": True,
+    })).json()
+
+    r = await regerar(cliente, resumo["id"])
+    assert r.status_code == 200
+    assert (r.json()["detalhamento"], r.json()["relacionados"]) == ("breve", True)
+    assert llm.recebidas[-1][0]["content"] == rotas_resumos.PROMPT_INTEGRADO_RELACIONADOS
+
+    # Só o que foi informado muda
+    r = await regerar(cliente, resumo["id"], relacionados=False)
+    assert (r.json()["detalhamento"], r.json()["relacionados"]) == ("breve", False)
+    assert llm.recebidas[-1][0]["content"] == rotas_resumos.PROMPT_INTEGRADO
+
+    # Sem corpo nenhum também vale
+    r = await cliente.post(f"/resumos/{resumo['id']}/regerar")
+    assert r.status_code == 200
+    assert (r.json()["detalhamento"], r.json()["relacionados"]) == ("breve", False)
+
+
+async def test_regerar_resumo_alheio_ou_inexistente_responde_404(novo_cliente):
+    ana = await logar(novo_cliente(), "ana")
+    beto = await logar(novo_cliente(), "beto")
+    resumo_id = (await resumir(ana, await enviar_pdf(ana, "dados da ana"))).json()["id"]
+
+    assert (await regerar(beto, resumo_id)).status_code == 404
+    assert (await regerar(ana, uuid.uuid4())).status_code == 404
+    assert (await regerar(novo_cliente(), resumo_id)).status_code == 401
+
+
+async def test_regerar_com_pdf_de_origem_excluido_responde_409(cliente):
+    await logar(cliente)
+    ids = [await enviar_pdf(cliente, "um", nome="a.pdf"), await enviar_pdf(cliente, "dois", nome="b.pdf")]
+    resumo = (await resumir_integrado(cliente, ids)).json()
+    assert (await cliente.delete(f"/arquivos/{ids[1]}")).status_code == 204
+
+    r = await regerar(cliente, resumo["id"], detalhamento="detalhado")
+    assert r.status_code == 409
+    assert r.json()["detail"] == (
+        'Não é possível regerar: o PDF "b.pdf" foi excluído. Envie de novo e gere um novo resumo.'
+    )
+    atual = (await cliente.get(f"/resumos/{resumo['id']}")).json()
+    assert atual["conteudo"] == resumo["conteudo"] and atual["detalhamento"] == "padrao"
+
+
+async def test_relacionados_em_resumo_de_um_pdf_responde_422(cliente):
+    await logar(cliente)
+    resumo = (await resumir(cliente, await enviar_pdf(cliente, "texto"))).json()
+    r = await regerar(cliente, resumo["id"], relacionados=True)
+    assert r.status_code == 422 and "resumo integrado" in r.json()["detail"]
+
+
+async def test_falha_do_modelo_ao_regerar_mantem_o_resumo(cliente):
+    await logar(cliente)
+    resumo = (await resumir(cliente, await enviar_pdf(cliente, "texto"))).json()
+
+    async def falhar():
+        raise RuntimeError("provedor fora do ar")
+
+    app.state.llm = LLMControlado(acao=falhar)
+    r = await regerar(cliente, resumo["id"], detalhamento="breve")
+    assert r.status_code == 502
+    assert (await cliente.get(f"/resumos/{resumo['id']}")).json() == resumo
+
+
+async def test_resumo_excluido_durante_a_regeracao_responde_404(cliente):
+    await logar(cliente)
+    resumo = (await resumir(cliente, await enviar_pdf(cliente, "texto"))).json()
+    exclusoes = []
+
+    async def excluir_resumo():
+        r = await asyncio.wait_for(cliente.delete(f"/resumos/{resumo['id']}"), timeout=10)
+        exclusoes.append(r.status_code)
+
+    app.state.llm = LLMControlado(acao=excluir_resumo)
+    r = await regerar(cliente, resumo["id"], detalhamento="breve")
+    assert exclusoes == [204]
+    assert r.status_code == 404 and r.json()["detail"] == "O resumo foi excluído durante a geração."
+    assert await contar_resumos() == 0
+
+
+async def test_pdf_excluido_durante_a_regeracao_perde_o_vinculo(cliente):
+    await logar(cliente)
+    ids = [await enviar_pdf(cliente, "um", nome="a.pdf"), await enviar_pdf(cliente, "dois", nome="b.pdf")]
+    resumo = (await resumir_integrado(cliente, ids)).json()
+    exclusoes = []
+
+    async def excluir_pdf():
+        r = await asyncio.wait_for(cliente.delete(f"/arquivos/{ids[0]}"), timeout=10)
+        exclusoes.append(r.status_code)
+
+    app.state.llm = LLMControlado(resposta="Nova versão.", acao=excluir_pdf)
+    r = await regerar(cliente, resumo["id"])
+    assert exclusoes == [204]
+    assert r.status_code == 200 and r.json()["conteudo"] == "Nova versão."
+    assert r.json()["origens"] == [{"arquivo_id": None, "nome": "a.pdf"}, {"arquivo_id": ids[1], "nome": "b.pdf"}]
+
+
+async def test_pdf_do_resumo_traz_as_opcoes(cliente):
+    await logar(cliente)
+    ids = [await enviar_pdf(cliente, "um"), await enviar_pdf(cliente, "dois")]
+    integrado = (await cliente.post("/resumos/integrado", json={
+        "arquivo_ids": ids, "detalhamento": "breve", "relacionados": True,
+    })).json()
+    simples = (await resumir(cliente, ids[0])).json()
+
+    assert "Detalhamento: Breve · Documentos relacionados" in texto_do_pdf(
+        (await baixar_pdf(cliente, integrado["id"])).content
+    )
+    texto_simples = texto_do_pdf((await baixar_pdf(cliente, simples["id"])).content)
+    assert "Detalhamento: Padrão" in texto_simples and "Documentos" not in texto_simples.split("Documento de origem")[0]
