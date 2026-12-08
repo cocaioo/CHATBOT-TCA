@@ -494,9 +494,20 @@ sem custo de API:
   da metade das letras do texto forma palavras, o PDF é recusado com `422`. Dígitos não contam,
   então tabelas e
   planilhas passam.
-- **Escopo:** tipo provável (sentença, acórdão, decisão judicial, contrato, termo aditivo, ata, lei
-  ou norma), número de páginas e seções encontradas (cláusulas, "I - RELATÓRIO", "DISPOSITIVO"...).
-  Isso vai para o bloco do documento no prompt.
+- **Escopo:** vai para o bloco do documento no prompt:
+  - tipo provável: jurídicos (sentença, acórdão, decisão judicial, contrato, termo aditivo, ata,
+    lei ou norma) e outros (edital, proposta comercial, artigo acadêmico, relatório financeiro ou
+    de vendas, relatório técnico ou gerencial). Edital, proposta e relatórios só contam pelo
+    título, nas primeiras palavras, porque leis e contratos citam essas palavras no meio do texto;
+  - número de páginas e seções encontradas. Nos jurídicos: cláusulas, "I - RELATÓRIO",
+    "DISPOSITIVO"... Nos demais, quando não há essa estrutura: títulos numerados ("2.1 -
+    Resultados") e linhas curtas em maiúsculas. Linhas vizinhas do mesmo formato (listas, sumários,
+    timbres) são ignoradas. Esses títulos também servem de âncora na Janela Estrutural;
+  - período ou datas do início do documento ("janeiro/2026", "3º trimestre de 2025", "exercício de
+    2024", "05/02/2026"), até 4;
+  - valores em dinheiro e percentuais, os 12 primeiros distintos, com o total;
+  - linhas com aparência de tabela: 3 ou mais números que são ao menos 40% da linha. A partir de 3
+    linhas, a orientação pede para sintetizar as tabelas em vez de copiá-las.
 - **Orientação:** o modelo recebe um tamanho de resumo proporcional ao documento (de 150 a 300
   palavras até 4 mil caracteres, até 800 a 1.200 palavras acima de 60 mil; no integrado, mais 150
   por documento extra, até 1.500). O nível de detalhamento ajusta essa faixa: `breve` usa de 40%
@@ -505,8 +516,8 @@ sem custo de API:
   por exemplo: processo, partes, pedidos, decisão sobre cada pedido, valores concedidos separados
   dos pedidos, fundamentos, custas e honorários.
 
-Os títulos de seção vêm do próprio documento e ficam dentro do bloco `<documento>`, tratados como
-dado. A orientação, fora do bloco, é montada só com valores calculados pela aplicação.
+Títulos, datas e valores vêm do próprio documento e ficam dentro do bloco `<documento>`, tratados
+como dado. A orientação, fora do bloco, é montada só com valores calculados pela aplicação.
 
 #### Download em PDF
 
