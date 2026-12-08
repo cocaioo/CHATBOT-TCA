@@ -1,3 +1,5 @@
+> **Histórico do primeiro trabalho (chatbot).** O chat foi removido do projeto. Os requisitos do projeto final estão em [`requisitos-projeto-final.md`](requisitos-projeto-final.md).
+
 # Elicitação dos requisitos — Chatbot multiusuário
 
 ## 1. Objetivo e escopo
