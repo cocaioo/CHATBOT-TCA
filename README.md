@@ -296,6 +296,29 @@ execuções):
   nunca recebeu (o real é provimento parcial). É um risco real de alucinação com documentos acima
   do limite.
 
+Documentos reais (11 PDFs públicos: 7 sentenças do TJGO, 1 acórdão do TJSP e 3 contratos ou
+aditivos de prefeituras), com gabaritos escritos à mão que incluem **erros de relação**: valor
+atribuído à pessoa errada, total lido como "para cada um", pedido apresentado como concedido,
+valor mensal como global. O script `tests/avaliar_reais.py` compara 4 estratégias: o prompt atual
+(A), regras de relação no prompt (B), extração com frase literal conferida pela aplicação antes de
+redigir (C) e revisão por uma segunda chamada (D). Foram 132 chamadas no total, `gemini-3.1-flash-lite`:
+
+| Estratégia | Resumos | Fatos-chave | Erros de relação reais | Contas próprias | Tempo médio |
+|---|---|---|---|---|---|
+| A. Prompt atual | 44 | 93 a 94% | 0 | 1 | 2,7 s |
+| B. Regras de relação | 44 | 93 a 95% | 0 | 1 | 2,8 s |
+| C. Extrair, conferir, redigir | 11 | 95% | 0 | 0 | 4,9 s |
+| D. Revisão | 11 | 93% | 0 | 1 | 5,0 s |
+
+As regras sinalizaram 7 erros de relação, mas todos eram falsos positivos ao conferir à mão (o
+resumo citava corretamente os honorários da sentença anterior, um pedido subsidiário ou um pedido
+negado). O erro da pensão do TJGO não se repetiu em 9 novos resumos do mesmo documento. A taxa de
+erro de relação ficou abaixo de 1 em 110 resumos, baixa demais para separar as estratégias.
+C e D dobram o custo e o tempo sem ganho medido, e por isso **a aplicação continua com o prompt
+atual**. O que apareceu de fato: o modelo calculou a garantia de um contrato (5% do valor global)
+em 2 resumos, mesmo com a regra de não fazer contas. Os fatos que mais faltam são números de
+processo, pregão e dotação orçamentária dos contratos.
+
 Cada rodada também grava `validacao/qualidade/` (ou o caminho em `QUALIDADE_PASTA`, fora do git):
 uma pasta por caso com os PDFs enviados, o `gabarito.md` e o resumo de cada execução, para a
 validação humana.
