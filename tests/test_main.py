@@ -1,8 +1,8 @@
-async def test_inicio_redireciona_para_o_swagger(cliente):
+async def test_inicio_retorna_pagina_inicial(cliente):
     resposta = await cliente.get("/")
-    assert resposta.status_code == 307
-    assert resposta.headers["location"] == "/docs"
-
+    assert resposta.status_code == 200
+    assert "text/html" in resposta.headers["content-type"]
+    assert "Resumos" in resposta.text
 
 async def test_recursos_estaticos_sao_servidos(cliente):
     estilo = await cliente.get("/static/style.css")

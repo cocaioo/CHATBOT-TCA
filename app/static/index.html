@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f6fa">
+  <title>Resumos TCA | Documentos e Resumos</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <script>
+    try {
+      document.documentElement.dataset.theme =
+        localStorage.getItem("theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    } catch {
+      document.documentElement.dataset.theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    }
+  </script>
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/dashboard.css">
+  <script src="/static/vendor/marked.js" defer></script>
+  <script src="/static/vendor/purify.min.js" defer></script>
+  <script src="/static/dashboard.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Início">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none">
+            <path d="M7 3h7l5 5v11a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+            <path d="M14 3v5h5M9 13h6M9 17h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+        </span>
+        <span class="brand-name">Resumos <strong>TCA</strong></span>
+      </a>
+
+      <div class="topbar-actions">
+        <nav class="topbar-nav" aria-label="Navegação">
+          <a class="nav-link" href="/monitoramento">Monitoramento</a>
+          <a class="nav-link" href="/docs" target="_blank" rel="noopener">API</a>
+        </nav>
+
+        <div id="topbar-user-controls" class="topbar-nav" hidden>
+          <div class="user-pill">
+            <span class="user-avatar" id="topbar-avatar">?</span>
+            <span id="topbar-username">usuário</span>
+          </div>
+          <button class="btn btn-secondary btn-sm" id="btn-logout" type="button">Sair</button>
+        </div>
+
+        <button class="theme-button" id="theme-toggle" type="button" aria-label="Alternar tema">
+          <svg class="theme-icon-moon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+          </svg>
+          <svg class="theme-icon-sun" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="1.8"/>
+            <path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42m0-14.14-1.42 1.42M6.35 17.65l-1.42 1.42" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Bloco de autenticação (ponto de encaixe da Issue #16 do Anderson) -->
+    <section id="view-auth" class="auth-fallback" hidden>
+      <p class="eyebrow">ACESSO</p>
+      <h1 style="font-size: 26px; margin-bottom: 8px;">Entrar na conta</h1>
+      <p class="dash-subtitle" style="margin-bottom: 20px;">
+        Faça login com seu username ou e-mail para gerenciar PDFs e resumos.
+      </p>
+      <div id="quick-login-error" class="feedback-banner is-error" hidden></div>
+      <form id="quick-login-form">
+        <div class="field-group">
+          <label for="quick-login-user">Username ou e-mail</label>
+          <input id="quick-login-user" type="text" required autocomplete="username">
+        </div>
+        <div class="field-group">
+          <label for="quick-login-pass">Senha</label>
+          <input id="quick-login-pass" type="password" required autocomplete="current-password">
+        </div>
+        <button class="btn btn-primary" type="submit" style="width: 100%; margin-top: 6px;">Entrar</button>
+      </form>
+      <p class="dash-subtitle" style="margin-top: 14px; font-size: 12px;">
+        Ainda não tem conta? Crie uma em <a class="nav-link" href="/docs#/Autentica%C3%A7%C3%A3o/registrar_auth_registro_post" target="_blank">/docs</a> enquanto a tela de cadastro do #16 é integrada.
+      </p>
+    </section>
+
+    <!-- Dashboard Principal (Issues #17 e #18) -->
+    <main id="view-dashboard" class="dashboard-main" hidden>
+      <div id="dash-feedback" class="feedback-banner" role="status" hidden>
+        <span id="dash-feedback-text"></span>
+        <button id="dash-feedback-close" type="button" class="btn btn-sm" aria-label="Fechar aviso">✕</button>
+      </div>
+
+      <div class="dash-header">
+        <div>
+          <p class="eyebrow">PAINEL DE DOCUMENTOS</p>
+          <h1>Meus PDFs e Resumos</h1>
+          <p class="dash-subtitle">Envie documentos PDF e gere resumos individuais ou integrados.</p>
+        </div>
+
+        <aside class="quota-card" aria-label="Uso da cota de armazenamento">
+          <div class="quota-top">
+            <span>Armazenamento</span>
+            <span id="quota-text">0 B de 500 MB (0%)</span>
+          </div>
+          <div class="quota-bar">
+            <div class="quota-fill" id="quota-fill"></div>
+          </div>
+        </aside>
+      </div>
+
+      <div class="dash-grid">
+        <!-- Coluna 1: Arquivos PDF (#17) -->
+        <section class="panel-card" aria-labelledby="heading-files">
+          <div class="panel-header">
+            <h2 id="heading-files">Documentos PDF</h2>
+            <span class="panel-meta" id="files-total-meta">0 arquivos</span>
+          </div>
+
+          <input id="pdf-file-input" type="file" accept="application/pdf,.pdf" hidden>
+          <div class="upload-dropzone" id="upload-dropzone" role="button" tabindex="0">
+            <strong id="upload-status-text">Clique para escolher um PDF ou arraste aqui (até 50 MB)</strong>
+            <span>Apenas arquivos PDF válidos são aceitos na sua cota de 500 MB</span>
+          </div>
+
+          <div class="selection-bar" id="selection-bar" hidden>
+            <span id="selection-count"></span>
+            <div class="selection-actions">
+              <button class="btn btn-secondary btn-sm" id="btn-clear-selection" type="button">Limpar</button>
+              <button class="btn btn-primary btn-sm" id="btn-generate-integrated" type="button">Gerar resumo integrado</button>
+            </div>
+          </div>
+
+          <ul class="item-list" id="files-list"></ul>
+
+          <div class="pagination-bar">
+            <span id="files-page-info">Página 1 de 1</span>
+            <div class="pagination-buttons">
+              <button class="btn btn-secondary btn-sm" id="files-prev" type="button" disabled>Anterior</button>
+              <button class="btn btn-secondary btn-sm" id="files-next" type="button" disabled>Próxima</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Coluna 2: Resumos (#18) -->
+        <section class="panel-card" aria-labelledby="heading-summaries">
+          <div class="panel-header">
+            <h2 id="heading-summaries">Resumos Gerados</h2>
+            <span class="panel-meta" id="summaries-total-meta">0 resumos</span>
+          </div>
+
+          <div class="filter-chip" id="summaries-filter-chip" hidden>
+            <span id="summaries-filter-label"></span>
+            <button id="btn-clear-filter" type="button" title="Remover filtro" aria-label="Remover filtro">✕</button>
+          </div>
+
+          <ul class="item-list" id="summaries-list"></ul>
+
+          <div class="pagination-bar">
+            <span id="summaries-page-info">Página 1 de 1</span>
+            <div class="pagination-buttons">
+              <button class="btn btn-secondary btn-sm" id="summaries-prev" type="button" disabled>Anterior</button>
+              <button class="btn btn-secondary btn-sm" id="summaries-next" type="button" disabled>Próxima</button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Modal de leitura detalhada do resumo (#18) -->
+  <div class="modal-backdrop" id="summary-modal" role="dialog" aria-modal="true" aria-labelledby="modal-summary-title" hidden>
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h3 id="modal-summary-title">Resumo</h3>
+          <div class="modal-origins" id="modal-summary-origins"></div>
+        </div>
+        <button class="btn btn-secondary btn-sm" id="modal-close-btn" type="button" aria-label="Fechar">Fechar</button>
+      </div>
+      <div class="modal-body markdown-content" id="modal-summary-body"></div>
+      <div class="modal-footer">
+        <span class="panel-meta" id="modal-summary-date"></span>
+        <div class="item-actions">
+          <button class="btn btn-secondary btn-sm" id="modal-copy-btn" type="button">Copiar Markdown</button>
+          <button class="btn btn-danger btn-sm" id="modal-delete-btn" type="button">Excluir resumo</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
