@@ -1158,3 +1158,113 @@ async def test_pdf_do_resumo_traz_as_opcoes(cliente):
     )
     texto_simples = texto_do_pdf((await baixar_pdf(cliente, simples["id"])).content)
     assert "Detalhamento: Padrão" in texto_simples and "Documentos" not in texto_simples.split("Documento de origem")[0]
+
+
+# --- Metadados de geração e escolha de modelo ---
+
+
+async def test_listar_modelos_disponiveis(cliente):
+    assert (await cliente.get("/resumos/modelos")).status_code == 401
+    await logar(cliente)
+    r = await cliente.get("/resumos/modelos")
+    assert r.status_code == 200
+    dados = r.json()
+    assert dados["padrao"] == config.llm_modelo
+    assert "gemini-3.1-flash-lite" in dados["modelos"]
+    assert "gemini-3.5-flash" in dados["modelos"]
+    assert "gemini-3.8-flash" in dados["modelos"]
+
+
+async def test_resumo_retorna_e_persiste_metadados_e_modelo_escolhido(cliente):
+    await logar(cliente)
+    modelos_usados = []
+
+    class LLMGravador:
+        async def gerar(self, mensagens, *, modelo=None):
+            modelos_usados.append(modelo)
+            return "Resumo com modelo escolhido."
+
+    app.state.llm = LLMGravador()
+    arquivo_id = await enviar_pdf(cliente, "Relatorio trimestral de vendas")
+
+    # Padrão quando modelo não é informado
+    r_padrao = await cliente.post("/resumos/arquivo", json={"arquivo_id": arquivo_id})
+    assert r_padrao.status_code == 201
+    d_padrao = r_padrao.json()
+    assert d_padrao["modelo"] == config.llm_modelo
+    assert isinstance(d_padrao["tempo_geracao_s"], float) and d_padrao["tempo_geracao_s"] >= 0
+    assert d_padrao["dentro_da_meta"] is True
+
+    # Modelo escolhido explicitamente
+    r_38 = await cliente.post(
+        "/resumos/arquivo", json={"arquivo_id": arquivo_id, "modelo": "gemini-3.8-flash"}
+    )
+    assert r_38.status_code == 201
+    d_38 = r_38.json()
+    assert d_38["modelo"] == "gemini-3.8-flash"
+    assert d_38["dentro_da_meta"] is True
+    assert modelos_usados == [config.llm_modelo, "gemini-3.8-flash"]
+
+    # Persistido no banco e retornado na consulta
+    consultado = (await cliente.get(f"/resumos/{d_38['id']}")).json()
+    assert consultado["modelo"] == "gemini-3.8-flash"
+    assert consultado["tempo_geracao_s"] == d_38["tempo_geracao_s"]
+    assert consultado["dentro_da_meta"] is True
+
+
+async def test_modelo_invalido_recusado_com_422(cliente):
+    await logar(cliente)
+    arquivo_id = await enviar_pdf(cliente, "texto")
+    r = await cliente.post(
+        "/resumos/arquivo", json={"arquivo_id": arquivo_id, "modelo": "gemini-inexistente"}
+    )
+    assert r.status_code == 422
+
+
+async def test_resumo_integrado_e_regerar_trocam_modelo_e_atualizam_metadados(cliente):
+    await logar(cliente)
+    modelos_usados = []
+
+    class LLMGravador:
+        async def gerar(self, mensagens, *, modelo=None):
+            modelos_usados.append(modelo)
+            return f"Gerado com {modelo}"
+
+    app.state.llm = LLMGravador()
+    ids = [await enviar_pdf(cliente, "um", nome="a.pdf"), await enviar_pdf(cliente, "dois", nome="b.pdf")]
+
+    r = await cliente.post(
+        "/resumos/integrado", json={"arquivo_ids": ids, "modelo": "gemini-3.5-flash"}
+    )
+    assert r.status_code == 201
+    resumo = r.json()
+    assert resumo["modelo"] == "gemini-3.5-flash"
+    assert resumo["dentro_da_meta"] is True
+
+    # Regerar sem informar modelo mantém o salvo
+    r_mantem = await cliente.post(f"/resumos/{resumo['id']}/regerar", json={"detalhamento": "breve"})
+    assert r_mantem.status_code == 200
+    assert r_mantem.json()["modelo"] == "gemini-3.5-flash"
+
+    # Regerar trocando para gemini-3.8-flash
+    r_troca = await cliente.post(
+        f"/resumos/{resumo['id']}/regerar", json={"modelo": "gemini-3.8-flash"}
+    )
+    assert r_troca.status_code == 200
+    assert r_troca.json()["modelo"] == "gemini-3.8-flash"
+    assert modelos_usados == ["gemini-3.5-flash", "gemini-3.5-flash", "gemini-3.8-flash"]
+
+
+async def test_dentro_da_meta_falso_quando_passa_do_limite(cliente, monkeypatch):
+    await logar(cliente)
+    monkeypatch.setattr(config, "resumo_meta_segundos", 0.01)
+
+    async def demorar():
+        await asyncio.sleep(0.05)
+
+    app.state.llm = LLMControlado(acao=demorar)
+    r = await resumir(cliente, await enviar_pdf(cliente, "texto"))
+    assert r.status_code == 201
+    dados = r.json()
+    assert dados["tempo_geracao_s"] >= 0.01
+    assert dados["dentro_da_meta"] is False

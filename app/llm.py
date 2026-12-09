@@ -17,7 +17,13 @@ Mensagens = list[dict[str, str]]
 
 
 class ClienteLLM(Protocol):
-    async def gerar(self, mensagens: Mensagens, *, max_output_tokens: int | None = None) -> str: ...
+    async def gerar(
+        self,
+        mensagens: Mensagens,
+        *,
+        max_output_tokens: int | None = None,
+        modelo: str | None = None,
+    ) -> str: ...
 
 
 class LLMFalso:
@@ -25,8 +31,16 @@ class LLMFalso:
 
     def __init__(self, atraso: float = 0.05) -> None:
         self.atraso = atraso
+        self.ultimo_modelo: str | None = None
 
-    async def gerar(self, mensagens: Mensagens, *, max_output_tokens: int | None = None) -> str:
+    async def gerar(
+        self,
+        mensagens: Mensagens,
+        *,
+        max_output_tokens: int | None = None,
+        modelo: str | None = None,
+    ) -> str:
+        self.ultimo_modelo = modelo or config.llm_modelo
         pedido = next((m["content"] for m in reversed(mensagens) if m["role"] == "user"), "")
         await asyncio.sleep(self.atraso)
         return f"[modelo simulado] Você perguntou: {pedido}"
@@ -98,10 +112,16 @@ class LLMGemini:
             thinking_config=types.ThinkingConfig(thinking_budget=config.llm_orcamento_raciocinio),
         )
 
-    async def gerar(self, mensagens: Mensagens, *, max_output_tokens: int | None = None) -> str:
+    async def gerar(
+        self,
+        mensagens: Mensagens,
+        *,
+        max_output_tokens: int | None = None,
+        modelo: str | None = None,
+    ) -> str:
         sistema, conteudos = para_gemini(mensagens)
         resposta = await self.cliente.aio.models.generate_content(
-            model=config.llm_modelo,
+            model=modelo or config.llm_modelo,
             contents=conteudos,
             config=self._configuracao(sistema, max_output_tokens=max_output_tokens),
         )

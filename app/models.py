@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, SmallInteger, String, Text, func
+from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, SmallInteger, String, Text, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -69,6 +69,9 @@ class Resumo(Base):
     detalhamento: Mapped[str] = mapped_column(String(10), default="padrao", server_default="padrao")
     # Resumo integrado de documentos que se relacionam (análise conjunta, por tema)
     relacionados: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    # Modelo Gemini usado e tempo total de geração (segundos); NULL em resumos anteriores à migração
+    modelo: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    tempo_geracao_s: Mapped[float | None] = mapped_column(Float, nullable=True)
     # Data da geração do conteúdo atual: uma regeração a atualiza
     criado_em: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 

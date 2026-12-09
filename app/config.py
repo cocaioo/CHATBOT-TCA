@@ -61,6 +61,10 @@ class Config(BaseSettings):
     llm_provedor: str = "gemini"
     gemini_api_key: str = ""
     llm_modelo: str = "gemini-3.1-flash-lite"
+    # Modelos Gemini liberados para escolha do usuário na geração de resumos (separados por vírgula)
+    llm_modelos_disponiveis: str = "gemini-3.1-flash-lite,gemini-3.5-flash,gemini-3.8-flash"
+    # Meta de desempenho do projeto (seção 7 do enunciado): resumo gerado em menos de 30 s
+    resumo_meta_segundos: float = Field(30.0, gt=0)
     llm_timeout_segundos: float = 90
     # Tentativas por resumo quando o Gemini falha temporariamente (408, 500, 502, 503, 504); 1 desliga
     llm_tentativas: int = Field(3, ge=1)
@@ -68,6 +72,14 @@ class Config(BaseSettings):
     llm_chamadas_simultaneas: int = Field(4, ge=1)
     # Tokens de "raciocínio" do Gemini: 0 desliga (menor latência), -1 automático
     llm_orcamento_raciocinio: int = 0
+
+    @property
+    def modelos_disponiveis(self) -> list[str]:
+        """Lista ordenada e sem duplicatas dos modelos Gemini permitidos (sempre inclui o padrão)."""
+        itens = [m.strip() for m in self.llm_modelos_disponiveis.split(",") if m.strip()]
+        if self.llm_modelo and self.llm_modelo not in itens:
+            itens.insert(0, self.llm_modelo)
+        return list(dict.fromkeys(itens))
 
     @model_validator(mode="after")
     def _limites_do_resumo(self) -> "Config":

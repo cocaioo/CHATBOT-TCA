@@ -506,6 +506,23 @@ a.btn {
   outline-offset: -3px;
 }
 
+.options-select {
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.options-select:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
 .options-actions {
   display: flex;
   justify-content: flex-end;
@@ -792,6 +809,12 @@ a.btn {
   font-weight: 600;
   background: var(--surface-subtle);
   color: var(--ink-soft);
+}
+
+.badge-success {
+  border-color: var(--success-line);
+  background: var(--success-bg);
+  color: var(--success);
 }
 
 .badge-warn {

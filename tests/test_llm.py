@@ -58,3 +58,11 @@ def test_criar_llm(monkeypatch):
     monkeypatch.setattr(config, "llm_provedor", "openai")
     with pytest.raises(ValueError, match="gemini"):
         criar_llm()
+
+
+async def test_llm_falso_registra_modelo_escolhido():
+    llm = LLMFalso(atraso=0)
+    await llm.gerar([{"role": "user", "content": "Oi"}])
+    assert llm.ultimo_modelo == config.llm_modelo
+    await llm.gerar([{"role": "user", "content": "Oi"}], modelo="gemini-3.8-flash")
+    assert llm.ultimo_modelo == "gemini-3.8-flash"

@@ -526,16 +526,21 @@ def _eh_erro_fallback(erro: BaseException) -> bool:
     )
 
 
-async def _chamar_llm(
-    llm: ClienteLLM, mensagens: Mensagens, *, max_output_tokens: int | None = None
+async def chamar_llm(
+    llm: ClienteLLM,
+    mensagens: Mensagens,
+    *,
+    max_output_tokens: int | None = None,
+    modelo: str | None = None,
 ) -> str:
-    if max_output_tokens is not None:
-        params = inspect.signature(llm.gerar).parameters
-        if "max_output_tokens" in params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-        ):
-            return await llm.gerar(mensagens, max_output_tokens=max_output_tokens)
-    return await llm.gerar(mensagens)
+    params = inspect.signature(llm.gerar).parameters
+    aceita_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, object] = {}
+    if max_output_tokens is not None and ("max_output_tokens" in params or aceita_var_kw):
+        kwargs["max_output_tokens"] = max_output_tokens
+    if modelo is not None and ("modelo" in params or aceita_var_kw):
+        kwargs["modelo"] = modelo
+    return await llm.gerar(mensagens, **kwargs)
 
 
 async def executar_map_reduce(
@@ -548,6 +553,7 @@ async def executar_map_reduce(
     orientacao_texto: str,
     timeout_total: float,
     limitador: anyio.CapacityLimiter | None = None,
+    modelo: str | None = None,
 ) -> str:
     """Executa Map em paralelo (com semáforo global e teto de saída) seguido de 1 Reduce.
 
@@ -576,10 +582,11 @@ async def executar_map_reduce(
                 limite_tentativa = min(config.resumo_map_timeout_segundos, restante_chamada)
                 with anyio.fail_after(limite_tentativa):
                     resposta = (
-                        await _chamar_llm(
+                        await chamar_llm(
                             llm,
                             mensagens,
                             max_output_tokens=config.resumo_map_max_tokens,
+                            modelo=modelo,
                         )
                     ).strip()
             except TimeoutError as exc:
@@ -651,7 +658,7 @@ async def executar_map_reduce(
         if restante_final <= 0:
             raise TimeoutError("Tempo esgotado na fase Reduce")
         with anyio.fail_after(restante_final):
-            conteudo = (await llm.gerar(mensagens)).strip()
+            conteudo = (await chamar_llm(llm, mensagens, modelo=modelo)).strip()
     finally:
         sem.release()
     return conteudo

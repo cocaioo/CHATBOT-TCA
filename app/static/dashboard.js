@@ -38,6 +38,12 @@
   };
 
   const DETAIL_LABELS = { breve: "Breve", padrao: "Padrão", detalhado: "Detalhado" };
+  const MODEL_LABELS = {
+    "gemini-3.1-flash-lite": "Gemini 3.1 Flash-Lite",
+    "gemini-3.5-flash": "Gemini 3.5 Flash",
+    "gemini-3.8-flash": "Gemini 3.8 Flash",
+  };
+  const DEFAULT_MODELS = ["gemini-3.1-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash"];
   const GENERATION_STAGES = [
     { afterSeconds: 3, text: "Processando conteúdo com o Gemini..." },
     { afterSeconds: 10, text: "Consolidando pontos principais, datas e valores..." },
@@ -58,6 +64,8 @@
       filterFileId: null,
       filterFileName: null,
       activeSummary: null,
+      models: [...DEFAULT_MODELS],
+      defaultModel: DEFAULT_MODELS[0],
       pendingFeedback: null,
       isUploading: false,
       isGenerating: false,
@@ -396,10 +404,53 @@
     if (await checkSession()) startSession();
   }
 
+  function formatModelName(modelId) {
+    if (!modelId) return "";
+    return MODEL_LABELS[modelId] || modelId;
+  }
+
+  function formatDuration(seconds) {
+    if (typeof seconds !== "number" || !Number.isFinite(seconds)) return "";
+    return `${seconds.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 2 })} s`;
+  }
+
+  function renderModelOptions() {
+    const select = $("summary-model-select");
+    if (!select) return;
+    const current = select.value;
+    select.textContent = "";
+    for (const modelId of state.models) {
+      const opt = document.createElement("option");
+      opt.value = modelId;
+      const label = formatModelName(modelId);
+      opt.textContent = modelId === state.defaultModel ? `${label} (padrão)` : label;
+      select.appendChild(opt);
+    }
+    select.value = state.models.includes(current) ? current : state.defaultModel;
+  }
+
+  async function loadModels() {
+    const owner = state;
+    try {
+      const res = await apiFetch("/resumos/modelos");
+      if (!res.ok || state !== owner) return;
+      const data = await res.json();
+      if (state !== owner) return;
+      if (Array.isArray(data.modelos) && data.modelos.length > 0) {
+        state.models = data.modelos;
+        state.defaultModel = data.padrao || data.modelos[0];
+        renderModelOptions();
+      }
+    } catch {
+      // Mantém a lista padrão embutida se a consulta falhar
+    }
+  }
+
   function startSession() {
     renderUserControls();
     state.view = null;
     renderRoute({ initial: true });
+    loadModels();
     loadFiles(0);
     loadSummaries(0);
   }
@@ -928,23 +979,28 @@
   }
 
   // --- Diálogo de opções do resumo (#33) ---
-  // Resolve com { detalhamento, relacionados } ou null se o usuário cancelar.
+  // Resolve com { detalhamento, relacionados, modelo } ou null se o usuário cancelar.
   function askSummaryOptions({ count, initial = {}, subtitle = "", confirmLabel = "Gerar", showOrderHint = true }) {
     const dialog = $("summary-options");
     const form = $("summary-options-form");
     const integrated = count > 1;
+    const defaultModel = state.defaultModel || DEFAULT_MODELS[0];
+    const initialModel = initial.modelo && state.models.includes(initial.modelo) ? initial.modelo : defaultModel;
     const fallback = {
       detalhamento: initial.detalhamento || "padrao",
       relacionados: integrated && Boolean(initial.relacionados),
+      modelo: initialModel,
     };
     if (!dialog || !form || typeof dialog.showModal !== "function") return Promise.resolve(fallback);
 
+    renderModelOptions();
     $("summary-options-relation").hidden = !integrated;
     $("summary-options-order-hint").hidden = !showOrderHint;
     $("summary-options-subtitle").textContent = subtitle;
     $("summary-options-confirm").textContent = confirmLabel;
     form.elements.detalhamento.value = fallback.detalhamento;
     form.elements.relacionados.value = fallback.relacionados ? "sim" : "nao";
+    if (form.elements.modelo) form.elements.modelo.value = fallback.modelo;
 
     return new Promise((resolve) => {
       dialog.addEventListener(
@@ -957,6 +1013,7 @@
           resolve({
             detalhamento: form.elements.detalhamento.value,
             relacionados: integrated && form.elements.relacionados.value === "sim",
+            modelo: form.elements.modelo?.value || defaultModel,
           });
         },
         { once: true },
@@ -995,8 +1052,13 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(
           integrated
-            ? { arquivo_ids: ids, detalhamento: options.detalhamento, relacionados: options.relacionados }
-            : { arquivo_id: ids[0], detalhamento: options.detalhamento },
+            ? {
+                arquivo_ids: ids,
+                detalhamento: options.detalhamento,
+                relacionados: options.relacionados,
+                modelo: options.modelo,
+              }
+            : { arquivo_id: ids[0], detalhamento: options.detalhamento, modelo: options.modelo },
         ),
       });
       if (!res.ok) {
@@ -1043,7 +1105,11 @@
     const count = (resumo.origens || []).length;
     const options = await askSummaryOptions({
       count,
-      initial: { detalhamento: resumo.detalhamento, relacionados: resumo.relacionados },
+      initial: {
+        detalhamento: resumo.detalhamento,
+        relacionados: resumo.relacionados,
+        modelo: resumo.modelo,
+      },
       subtitle: "A nova versão substitui o resumo atual.",
       confirmLabel: "Regerar",
       showOrderHint: false,
@@ -1063,7 +1129,7 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(
-          count > 1 ? options : { detalhamento: options.detalhamento },
+          count > 1 ? options : { detalhamento: options.detalhamento, modelo: options.modelo },
         ),
       });
       if (!res.ok) throw new Error(await errorMessage(res, "regenerate", "Não foi possível regerar o resumo."));
@@ -1213,6 +1279,19 @@
           truncBadge.textContent = "Resumo parcial";
           sub.appendChild(truncBadge);
         }
+        if (resumo.modelo) {
+          const modelBadge = document.createElement("span");
+          modelBadge.className = "badge badge-muted";
+          modelBadge.textContent = formatModelName(resumo.modelo);
+          sub.appendChild(modelBadge);
+        }
+        if (typeof resumo.tempo_geracao_s === "number") {
+          const timeBadge = document.createElement("span");
+          timeBadge.className = `badge ${resumo.dentro_da_meta === false ? "badge-warn" : "badge-success"}`;
+          timeBadge.textContent = formatDuration(resumo.tempo_geracao_s);
+          timeBadge.title = resumo.dentro_da_meta === false ? "Acima da meta de 30 s" : "Dentro da meta (< 30 s)";
+          sub.appendChild(timeBadge);
+        }
         const dateSpan = document.createElement("span");
         dateSpan.textContent = formatDate(resumo.criado_em);
         sub.appendChild(dateSpan);
@@ -1332,11 +1411,26 @@
 
     const chips = $("summary-option-chips");
     chips.textContent = "";
-    const chipTexts = [`Detalhamento: ${DETAIL_LABELS[resumo.detalhamento] || "Padrão"}`];
-    if (isIntegrado) chipTexts.push(resumo.relacionados ? "Documentos relacionados" : "Documentos independentes");
-    for (const text of chipTexts) {
+    const chipItems = [{ text: `Detalhamento: ${DETAIL_LABELS[resumo.detalhamento] || "Padrão"}`, cls: "badge" }];
+    if (isIntegrado) {
+      chipItems.push({
+        text: resumo.relacionados ? "Documentos relacionados" : "Documentos independentes",
+        cls: "badge",
+      });
+    }
+    if (resumo.modelo) {
+      chipItems.push({ text: `Modelo: ${formatModelName(resumo.modelo)}`, cls: "badge" });
+    }
+    if (typeof resumo.tempo_geracao_s === "number") {
+      const ok = resumo.dentro_da_meta !== false;
+      chipItems.push({
+        text: `${formatDuration(resumo.tempo_geracao_s)} · ${ok ? "Dentro da meta (< 30 s)" : "Acima da meta (≥ 30 s)"}`,
+        cls: ok ? "badge badge-success" : "badge badge-warn",
+      });
+    }
+    for (const { text, cls } of chipItems) {
       const chip = document.createElement("span");
-      chip.className = "badge";
+      chip.className = cls;
       chip.textContent = text;
       chips.appendChild(chip);
     }

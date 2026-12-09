@@ -29,7 +29,7 @@ import anyio.to_thread
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -40,6 +40,7 @@ from .db import obter_db
 from .estrategia_resumo import (
     FallbackJanela,
     SEPARADOR_PAGINAS,
+    chamar_llm,
     empacotar_blocos,
     executar_map_reduce,
     montar_janela_estrutural,
@@ -97,9 +98,29 @@ NIVEIS_DETALHAMENTO: dict[str, _Nivel] = {
 MIN_PALAVRAS_RESUMO = 60
 
 
+def _validar_modelo(valor: str | None) -> str | None:
+    if valor is None:
+        return None
+    nome = valor.strip()
+    disponiveis = config.modelos_disponiveis
+    if nome not in disponiveis:
+        lista = ", ".join(disponiveis)
+        raise ValueError(f"Modelo não disponível: {nome!r}. Opções permitidas: {lista}.")
+    return nome
+
+
 class GerarResumoArquivo(BaseModel):
     arquivo_id: uuid.UUID
     detalhamento: Detalhamento = "padrao"
+    modelo: str | None = Field(
+        None,
+        description="Modelo Gemini usado na geração (opcional; usa o modelo padrão do servidor se omitido).",
+    )
+
+    @field_validator("modelo")
+    @classmethod
+    def modelo_valido(cls, valor: str | None) -> str | None:
+        return _validar_modelo(valor)
 
 
 class GerarResumoIntegrado(BaseModel):
@@ -112,6 +133,10 @@ class GerarResumoIntegrado(BaseModel):
         False, description="Os PDFs se relacionam (ex.: relatórios de períodos do mesmo negócio): "
         "o resumo faz uma análise conjunta, por tema, em vez de uma seção por documento",
     )
+    modelo: str | None = Field(
+        None,
+        description="Modelo Gemini usado na geração (opcional; usa o modelo padrão do servidor se omitido).",
+    )
 
     @field_validator("arquivo_ids")
     @classmethod
@@ -120,12 +145,28 @@ class GerarResumoIntegrado(BaseModel):
             raise ValueError("A seleção tem arquivos repetidos.")
         return arquivo_ids
 
+    @field_validator("modelo")
+    @classmethod
+    def modelo_valido(cls, valor: str | None) -> str | None:
+        return _validar_modelo(valor)
+
 
 class RegerarResumo(BaseModel):
     """Opções da nova geração; o que não for informado mantém o valor salvo no resumo."""
 
     detalhamento: Detalhamento | None = None
     relacionados: bool | None = None
+    modelo: str | None = None
+
+    @field_validator("modelo")
+    @classmethod
+    def modelo_valido(cls, valor: str | None) -> str | None:
+        return _validar_modelo(valor)
+
+
+class ModelosDisponiveisSaida(BaseModel):
+    padrao: str
+    modelos: list[str]
 
 
 class OrigemSaida(BaseModel):
@@ -143,8 +184,17 @@ class ResumoSaida(BaseModel):
     entrada_truncada: bool
     detalhamento: Detalhamento
     relacionados: bool
+    modelo: str | None = None
+    tempo_geracao_s: float | None = None
     criado_em: datetime
     origens: list[OrigemSaida]
+
+    @computed_field
+    @property
+    def dentro_da_meta(self) -> bool | None:
+        if self.tempo_geracao_s is None:
+            return None
+        return self.tempo_geracao_s < config.resumo_meta_segundos
 
 
 class ListaResumosSaida(BaseModel):
@@ -423,10 +473,12 @@ def _orientacao(analises: list[Analise], detalhamento: Detalhamento = "padrao") 
     return "\n".join(linhas)
 
 
-async def _gerar_com_llm(llm: ClienteLLM, mensagens: Mensagens) -> str:
+async def _gerar_com_llm(
+    llm: ClienteLLM, mensagens: Mensagens, *, modelo: str | None = None
+) -> str:
     try:
         with anyio.fail_after(config.llm_timeout_segundos):
-            conteudo = (await llm.gerar(mensagens)).strip()
+            conteudo = (await chamar_llm(llm, mensagens, modelo=modelo)).strip()
     except TimeoutError:
         logger.warning("O modelo não respondeu a tempo ao gerar um resumo")
         raise HTTPException(
@@ -492,6 +544,7 @@ async def _gerar_conteudo(
     *,
     detalhamento: Detalhamento = "padrao",
     relacionados: bool = False,
+    modelo: str | None = None,
 ) -> tuple[str, bool]:
     """Escolhe entre chamada direta, Map-Reduce paralelo e Janela Estrutural."""
     opcoes = {"detalhamento": detalhamento, "relacionados": relacionados}
@@ -506,7 +559,9 @@ async def _gerar_conteudo(
 
     # Faixa 1: cabe inteiro em uma única chamada ao modelo
     if not estourou_extracao and total_chars <= limite_chamada:
-        conteudo = await _gerar_com_llm(llm, _prompt(list(zip(nomes, extraidos)), **opcoes))
+        conteudo = await _gerar_com_llm(
+            llm, _prompt(list(zip(nomes, extraidos)), **opcoes), modelo=modelo
+        )
         return conteudo, False
 
     # Faixa 2: Map-Reduce paralelo (simples ou integrado)
@@ -531,6 +586,7 @@ async def _gerar_conteudo(
                     prompt_sistema_base=prompt_base,
                     orientacao_texto=_orientacao(analises, detalhamento),
                     timeout_total=config.llm_timeout_segundos,
+                    modelo=modelo,
                 )
             except FallbackJanela as motivo:
                 logger.warning("Map-Reduce degradado para janela estrutural: %s", motivo)
@@ -556,7 +612,9 @@ async def _gerar_conteudo(
 
     # Faixa 3: Janela Estrutural (ou corte simples se o limite for muito pequeno)
     janelas = _aplicar_janela(extraidos, limite_chamada)
-    conteudo = await _gerar_com_llm(llm, _prompt(list(zip(nomes, janelas)), **opcoes))
+    conteudo = await _gerar_com_llm(
+        llm, _prompt(list(zip(nomes, janelas)), **opcoes), modelo=modelo
+    )
     return conteudo, any(e.truncado for e in janelas)
 
 
@@ -644,12 +702,21 @@ async def _gerar_resumo(
     *,
     detalhamento: Detalhamento = "padrao",
     relacionados: bool = False,
+    modelo: str | None = None,
 ) -> Resumo:
     """Extrai o texto de cada PDF, gera o resumo (simples ou integrado) e o guarda."""
+    modelo_usado = modelo or config.llm_modelo
+    inicio = time.monotonic()
     nomes, extraidos = await _extrair_textos(db, usuario, arquivo_ids)
     conteudo, entrada_truncada = await _gerar_conteudo(
-        request.app.state.llm, nomes, extraidos, detalhamento=detalhamento, relacionados=relacionados
+        request.app.state.llm,
+        nomes,
+        extraidos,
+        detalhamento=detalhamento,
+        relacionados=relacionados,
+        modelo=modelo_usado,
     )
+    tempo_geracao_s = round(time.monotonic() - inicio, 2)
 
     existentes = await _ids_existentes(db, arquivo_ids)
     resumo = Resumo(
@@ -658,6 +725,8 @@ async def _gerar_resumo(
         entrada_truncada=entrada_truncada,
         detalhamento=detalhamento,
         relacionados=relacionados,
+        modelo=modelo_usado,
+        tempo_geracao_s=tempo_geracao_s,
         origens=[
             ResumoArquivo(posicao=i, arquivo_id=arquivo_id if arquivo_id in existentes else None, nome=nome)
             for i, (arquivo_id, nome) in enumerate(zip(arquivo_ids, nomes))
@@ -694,7 +763,10 @@ async def gerar_resumo_arquivo(
 ):
     """Extrai o texto do PDF, gera o resumo com o modelo e o guarda. Pode levar alguns segundos.
     Documentos longos são resumidos pelo início (`entrada_truncada` = `true`)."""
-    return await _gerar_resumo(request, db, usuario, [dados.arquivo_id], detalhamento=dados.detalhamento)
+    return await _gerar_resumo(
+        request, db, usuario, [dados.arquivo_id],
+        detalhamento=dados.detalhamento, modelo=dados.modelo,
+    )
 
 
 @router.post(
@@ -721,7 +793,7 @@ async def gerar_resumo_integrado(
 ):
     return await _gerar_resumo(
         request, db, usuario, dados.arquivo_ids,
-        detalhamento=dados.detalhamento, relacionados=dados.relacionados,
+        detalhamento=dados.detalhamento, relacionados=dados.relacionados, modelo=dados.modelo,
     )
 
 
@@ -762,16 +834,29 @@ async def regerar_resumo(
     arquivo_ids = [origem.arquivo_id for origem in resumo.origens]
     detalhamento = dados.detalhamento or resumo.detalhamento
     relacionados = resumo.relacionados if dados.relacionados is None else dados.relacionados
+    if dados.modelo is not None:
+        modelo_usado = dados.modelo
+    elif resumo.modelo in config.modelos_disponiveis:
+        modelo_usado = resumo.modelo
+    else:
+        modelo_usado = config.llm_modelo
     if relacionados and len(arquivo_ids) < 2:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="A opção de documentos relacionados só vale para o resumo integrado.",
         )
 
+    inicio = time.monotonic()
     nomes, extraidos = await _extrair_textos(db, usuario, arquivo_ids)
     conteudo, entrada_truncada = await _gerar_conteudo(
-        request.app.state.llm, nomes, extraidos, detalhamento=detalhamento, relacionados=relacionados
+        request.app.state.llm,
+        nomes,
+        extraidos,
+        detalhamento=detalhamento,
+        relacionados=relacionados,
+        modelo=modelo_usado,
     )
+    tempo_geracao_s = round(time.monotonic() - inicio, 2)
 
     # Trava o resumo e confere que ele ainda existe: pode ter sido excluído durante a geração.
     resumo = await db.scalar(
@@ -787,6 +872,8 @@ async def regerar_resumo(
     resumo.entrada_truncada = entrada_truncada
     resumo.detalhamento = detalhamento
     resumo.relacionados = relacionados
+    resumo.modelo = modelo_usado
+    resumo.tempo_geracao_s = tempo_geracao_s
     resumo.criado_em = func.now()
     # As origens ficam (mesma posição e nome); só perde o vínculo o PDF excluído durante a geração.
     for origem in resumo.origens:
@@ -823,6 +910,15 @@ async def listar_resumos(
         .limit(RESUMOS_POR_PAGINA).offset(deslocamento)
     )
     return {"resumos": list(resumos), "total": total}
+
+
+@router.get(
+    "/modelos", response_model=ModelosDisponiveisSaida,
+    summary="Listar os modelos Gemini disponíveis para resumo",
+    responses={401: {"description": "Sem login"}},
+)
+async def listar_modelos(_usuario: Usuario = Depends(obter_usuario_atual)):
+    return {"padrao": config.llm_modelo, "modelos": config.modelos_disponiveis}
 
 
 @router.get(
