@@ -25,7 +25,10 @@ from fpdf.enums import ResourceAccessPolicy
 # Horário de Brasília (sem horário de verão desde 2019); evita depender do tzdata no Windows
 FUSO = timezone(timedelta(hours=-3))
 CODIFICACAO = "windows-1252"
-AVISO_PARCIAL = "Resumo parcial: o material era longo e só o início do texto foi resumido."
+AVISO_PARCIAL = (
+    "Resumo parcial: o material era longo e só parte do texto foi resumida (o início e, quando "
+    "possível, trechos das seções intermediárias e o final)."
+)
 NOMES_DETALHAMENTO = {"breve": "Breve", "padrao": "Padrão", "detalhado": "Detalhado"}
 _EQUIVALENTES = str.maketrans({
     "≥": ">=", "≤": "<=", "≠": "!=", "≈": "~", "→": "->", "←": "<-", "⇒": "=>",

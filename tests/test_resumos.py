@@ -838,7 +838,7 @@ async def test_pdf_de_resumo_parcial_traz_o_aviso(cliente, monkeypatch):
     assert resumo["entrada_truncada"] is True
 
     texto = texto_do_pdf((await baixar_pdf(cliente, resumo["id"])).content)
-    assert "Resumo parcial: o material era longo e só o início do texto foi resumido." in texto
+    assert "Resumo parcial: o material era longo e só parte do texto foi resumida" in texto
 
 
 async def test_pdf_do_resumo_integrado_lista_as_origens_em_ordem(cliente):

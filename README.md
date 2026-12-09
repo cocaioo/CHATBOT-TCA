@@ -2,9 +2,10 @@
 
 Aplicação web para enviar documentos PDF e gerar resumos de um arquivo ou resumos integrados de
 vários, feita em Python (FastAPI + PostgreSQL) e usando o modelo **Gemini 3.1 Flash-Lite**, do
-Google, pago com os créditos da API do Gemini da equipe. Enquanto as telas do dashboard (RF-006)
-não ficam prontas, a interface é a própria API, usada pela documentação **Swagger**. Arquivos de
-infraestrutura (banco local e implantação no EC2) ficam em `infra/`.
+Google, pago com os créditos da API do Gemini da equipe. A interface é o dashboard web servido
+pela própria aplicação (`/`), e a API também pode ser usada pela documentação **Swagger**
+(`/docs`). Arquivos de infraestrutura (banco local e implantação no EC2) ficam em `infra/`.
+Como as peças se encaixam: [Arquitetura](#arquitetura).
 
 Os requisitos do projeto final e onde cada um está implementado estão em
 [`docs/requisitos-projeto-final.md`](docs/requisitos-projeto-final.md).
@@ -15,14 +16,13 @@ exemplo, está em `docs/elicitação dos requisitos.md`).
 
 ## Acesso público
 
-A aplicação está publicada no AWS EC2. O uso é o mesmo descrito neste README, trocando
-`http://localhost:8001` pelo endereço público:
-
-> Em 07/12/2026 o servidor ainda rodava a versão do primeiro trabalho (o chat). Até a `dev` atual
-> ser publicada (issues #11 e #19), as rotas deste README não existem no endereço público.
+A aplicação está publicada no AWS EC2, rodando a branch `dev`. O uso é o mesmo descrito neste
+README, trocando `http://localhost:8001` pelo endereço público:
 
 | O quê | Endereço |
 |---|---|
+| Dashboard (login, PDFs e resumos) | https://13.58.162.232/ |
+| Monitoramento da instância | https://13.58.162.232/monitoramento |
 | Documentação interativa (Swagger) | https://13.58.162.232/docs |
 | Verificação de funcionamento | https://13.58.162.232/saude |
 
@@ -48,7 +48,78 @@ Como o servidor está montado e como mantê-lo: [seção 9](#9-servidor-aws-ec2)
 Justificativas completas e histórico da escolha: `docs/elicitação dos requisitos.md`, seção 9,
 decisão 8.
 
+## Arquitetura
+
+### Onde roda o quê
+
+```mermaid
+flowchart LR
+    U["Navegador do usuário<br/>dashboard: index.html + dashboard.js"]
+
+    subgraph EC2["AWS EC2 t3.micro · Ubuntu 26.04 · Ohio (us-east-2)"]
+        N["nginx :443<br/>HTTPS Let's Encrypt<br/>limites de corpo e de taxa"]
+        A["FastAPI + uvicorn<br/>serviço systemd chatbot<br/>127.0.0.1:8000"]
+        P[("PostgreSQL 18<br/>usuários, sessões,<br/>metadados dos PDFs, resumos")]
+        D[["Disco: dados/<br/>PDFs e imagens de perfil"]]
+    end
+
+    G["Google Gemini API<br/>gemini-3.1-flash-lite"]
+
+    U -- "HTTPS (cookie de sessão)" --> N
+    N -- "proxy HTTP local" --> A
+    A -- "SQL (asyncpg)" --> P
+    A -- "leitura e escrita em streaming" --> D
+    A -- "HTTPS (google-genai)" --> G
+```
+
+| Onde | O quê | Observações |
+|---|---|---|
+| Navegador | Dashboard em HTML, CSS e JS puros (`app/static/`) | Servido pela própria aplicação em `/`; fala com a API por `fetch` e cookie de sessão. Monitoramento em `/monitoramento` |
+| EC2, nginx | Porta 80 (redireciona) e 443 (TLS) | Barra corpos grandes e excesso de tentativas antes do Python ([Limites no nginx](#limites-no-nginx)) |
+| EC2, aplicação | FastAPI assíncrono, serviço `chatbot` do systemd | Autenticação, upload, extração de texto (`pypdfium2`), pré-análise, escolha da estratégia, geração do PDF do resumo (`fpdf2`) e rotinas de limpeza |
+| EC2, PostgreSQL | Banco `chatbot`, só local | Usuários (hash Argon2), sessões (hash SHA-256 do token), cadastro dos PDFs e o **texto** dos resumos |
+| EC2, disco | `DIRETORIO_DADOS` | Os PDFs originais e as imagens de perfil. O PDF do resumo **não** é gravado: é montado a cada download |
+| Google | Gemini 3.1 Flash-Lite (ou outro da lista permitida) | Único serviço externo. A instância não precisa de GPU |
+
+### Fluxo das requisições
+
+Todas passam por `navegador → nginx → FastAPI`. As rotas protegidas conferem o cookie
+(`obter_usuario_atual`): o hash do token tem que existir na tabela de sessões e não ter expirado,
+senão `401`. O recurso de outro usuário responde `404`.
+
+1. **Cadastro e login** (`/auth/*`): o nginx limita a 10 tentativas por minuto por IP. A senha é
+   conferida com Argon2id numa thread, e o servidor grava uma sessão (hash do token) no PostgreSQL
+   e devolve o cookie `HttpOnly`.
+2. **Upload** (`POST /arquivos`): o PDF vai inteiro numa requisição, como corpo `application/pdf`.
+   O navegador recusa acima de 50 MB antes de enviar. O nginx repassa sem guardar
+   (`proxy_request_buffering off`). A aplicação confere login, `Content-Length` e cota, e grava o
+   corpo **em streaming** num `.parcial` no disco, interrompendo se passar de 50 MB ou se não
+   começar com `%PDF-`. Só então registra o arquivo no banco. Nenhum texto é extraído nesse
+   momento.
+3. **Resumo** (`POST /resumos/arquivo`, `/integrado` ou `/{id}/regerar`): tudo acontece a cada
+   pedido, nada é reaproveitado de pedidos anteriores.
+   1. Espera a vez na fila de extração (2 ao mesmo tempo; depois de 30 s, `503`).
+   2. Extrai o texto do disco com `pypdfium2` (até 300 páginas, 30 s e 600 mil caracteres) e
+      confere a legibilidade (`422` se for ilegível).
+   3. Escolhe a estratégia pelo total de caracteres
+      ([Documentos longos](#documentos-longos-três-estratégias)): chamada única, Map-Reduce ou
+      Janela Estrutural.
+   4. Monta o prompt com a pré-análise de cada PDF (tipo, seções, período, valores, tabelas,
+      tamanho do resumo) e chama o Gemini.
+   5. Grava o texto (Markdown) do resumo no PostgreSQL, com modelo e tempo de geração, e devolve
+      ao navegador, que renderiza o Markdown.
+4. **Abrir o PDF original** (`GET /arquivos/{id}/pdf`): servido do disco em streaming
+   (`FileResponse`), aberto no navegador (`inline`).
+5. **Baixar o resumo em PDF** (`GET /resumos/{id}/pdf`): lê o texto do resumo no banco, monta o
+   PDF em memória com `fpdf2` (no máximo 2 ao mesmo tempo) e devolve como anexo. Não chama o
+   Gemini.
+
+Em segundo plano, a aplicação apaga sessões expiradas, conclui exclusões de PDFs pendentes e
+coleta as métricas exibidas em `/monitoramento`.
+
 ## Sumário
+
+- [Arquitetura](#arquitetura)
 
 1. [Pré-requisitos](#1-pré-requisitos)
 2. [Rodando localmente](#2-rodando-localmente)
@@ -99,6 +170,13 @@ recriado a cada teste e não precisa):
 
 ```powershell
 Get-Content -Raw infra/migracao-opcoes-resumo.sql | docker exec -i chatbot-tca-db-1 psql -U chatbot -d chatbot
+```
+
+Se a tabela `resumos` é anterior à escolha de modelo, adicione também as colunas `modelo` e
+`tempo_geracao_s` (resumos antigos ficam com `null` nelas):
+
+```powershell
+Get-Content -Raw infra/migracao-metadados-resumo.sql | docker exec -i chatbot-tca-db-1 psql -U chatbot -d chatbot
 ```
 
 ### 2.2 Criar o ambiente virtual e instalar as dependências
@@ -375,7 +453,9 @@ Todas são lidas do `.env` (ou de variáveis de ambiente).
 | `INTERVALO_LIMPEZA_SEGUNDOS` | `300` | Intervalo da rotina que apaga sessões expiradas e conclui exclusões pendentes de PDFs |
 | `LLM_PROVEDOR` | `gemini` | `gemini` ou `falso` (simulado, usado nos testes) |
 | `GEMINI_API_KEY` | vazio | Chave da API do Gemini (obrigatória com `gemini`) |
-| `LLM_MODELO` | `gemini-3.1-flash-lite` | Nome do modelo |
+| `LLM_MODELO` | `gemini-3.1-flash-lite` | Modelo padrão, usado quando o pedido não escolhe outro |
+| `LLM_MODELOS_DISPONIVEIS` | `gemini-3.1-flash-lite,gemini-3.5-flash,gemini-3.8-flash` | Modelos que o usuário pode escolher, separados por vírgula (o padrão sempre entra na lista) |
+| `RESUMO_META_SEGUNDOS` | `30` | Meta de tempo por resumo (seção 7 do enunciado); define o campo `dentro_da_meta` |
 | `LLM_ORCAMENTO_RACIOCINIO` | `0` | Tokens de raciocínio: `0` desliga, `-1` automático |
 | `LLM_TIMEOUT_SEGUNDOS` | `90` | Tempo máximo de espera pelo modelo, somando as tentativas |
 | `LLM_TENTATIVAS` | `3` | Tentativas por resumo quando o modelo falha temporariamente (`1` desliga a repetição) |
@@ -475,9 +555,10 @@ Todas as rotas exigem login; o resumo ou o PDF de outro usuário responde `404`.
 
 | Endpoint | Descrição |
 |---|---|
-| `POST /resumos/arquivo` | `{"arquivo_id": "<id do PDF>", "detalhamento": "padrao"}`. Extrai o texto do PDF, gera o resumo com o modelo e o guarda. `detalhamento` (opcional) é `breve`, `padrao` ou `detalhado`. Responde `201` com o resumo. Pode levar alguns segundos. |
-| `POST /resumos/integrado` | `{"arquivo_ids": ["<id 1>", "<id 2>", ...], "detalhamento": "padrao", "relacionados": false}`, de 2 a 10 PDFs sem repetição. Gera um único resumo consolidado, que indica de qual documento vem cada informação. Com `relacionados: false` (padrão), os documentos são independentes: uma seção por documento e as concordâncias e diferenças entre eles. Com `relacionados: true` (ex.: relatórios de meses diferentes do mesmo comércio), a leitura é conjunta: pontos por tema, evolução entre os documentos e o quadro geral. Responde `201` com o resumo. |
-| `POST /resumos/{id}/regerar` | `{"detalhamento": "detalhado", "relacionados": true}`, ambos opcionais (o que faltar mantém o valor salvo). Gera de novo a partir dos mesmos PDFs e **substitui** o resumo: o `id` não muda e `criado_em` passa a ser a data da nova geração. Responde `200`; `409` se algum PDF de origem foi excluído; `422` para `relacionados` num resumo de um PDF. Se o modelo falhar, o resumo continua como estava. |
+| `GET /resumos/modelos` | `{"padrao": "gemini-3.1-flash-lite", "modelos": [...]}`: os modelos Gemini que podem ser escolhidos na geração (`LLM_MODELOS_DISPONIVEIS`). |
+| `POST /resumos/arquivo` | `{"arquivo_id": "<id do PDF>", "detalhamento": "padrao", "modelo": "gemini-3.1-flash-lite"}`. Extrai o texto do PDF, gera o resumo com o modelo e o guarda. `detalhamento` (opcional) é `breve`, `padrao` ou `detalhado`. `modelo` (opcional) precisa estar na lista de `GET /resumos/modelos` (senão, `422`); sem ele, usa `LLM_MODELO`. Responde `201` com o resumo. Pode levar alguns segundos. |
+| `POST /resumos/integrado` | `{"arquivo_ids": ["<id 1>", "<id 2>", ...], "detalhamento": "padrao", "relacionados": false, "modelo": "..."}`, de 2 a 10 PDFs sem repetição; `modelo` como no resumo de um PDF. Gera um único resumo consolidado, que indica de qual documento vem cada informação. Com `relacionados: false` (padrão), os documentos são independentes: uma seção por documento e as concordâncias e diferenças entre eles. Com `relacionados: true` (ex.: relatórios de meses diferentes do mesmo comércio), a leitura é conjunta: pontos por tema, evolução entre os documentos e o quadro geral. Responde `201` com o resumo. |
+| `POST /resumos/{id}/regerar` | `{"detalhamento": "detalhado", "relacionados": true, "modelo": "..."}`, todos opcionais (o que faltar mantém o valor salvo; se o modelo salvo saiu da lista permitida, usa `LLM_MODELO`). Gera de novo a partir dos mesmos PDFs e **substitui** o resumo: o `id` não muda e `criado_em` passa a ser a data da nova geração. Responde `200`; `409` se algum PDF de origem foi excluído; `422` para `relacionados` num resumo de um PDF. Se o modelo falhar, o resumo continua como estava. |
 | `GET /resumos?deslocamento=0` | Lista até 10 resumos do usuário, do mais recente ao mais antigo, com `resumos` e `total`. Com `arquivo_id=<id do PDF>`, lista só os resumos (simples ou integrados) que usaram aquele PDF; `404` se o PDF for de outro usuário, não existir ou já tiver sido excluído. |
 | `GET /resumos/{id}` | Um resumo. |
 | `GET /resumos/{id}/pdf` | O resumo em PDF, como anexo para download (`resumo-AAAA-MM-DD.pdf`). Traz título, data, nível de detalhamento (e, no integrado, se os documentos são relacionados), PDFs de origem, o aviso de resumo parcial quando houver e o conteúdo formatado. |
@@ -521,9 +602,10 @@ como dado. A orientação, fora do bloco, é montada só com valores calculados 
 
 #### Download em PDF
 
-A ideia para o front-end: a página do resumo mostra o `conteudo` (Markdown) renderizado em HTML,
-com um botão "Baixar PDF" que é só um link para a rota. O cookie de sessão vai junto, e o
-navegador baixa o arquivo:
+O dashboard mostra o `conteudo` (Markdown) renderizado em HTML. O botão "Baixar PDF" faz um
+`fetch` da rota (o cookie de sessão vai junto), transforma a resposta em `blob` e dispara o
+download com o nome do `Content-Disposition`. Se o usuário sair da conta no meio, o arquivo não é
+salvo. Fora do dashboard, um link simples também funciona:
 
 ```html
 <a href="/resumos/3f2c.../pdf" download>Baixar PDF</a>
@@ -541,9 +623,12 @@ equivalentes em texto: `≥` vira `>=`, `→` vira `->` e emoji vira `?`. HTML b
 Markdown (`![...](...)`) não são interpretados: aparecem como texto, sem abrir arquivos locais nem
 URLs externas.
 
-Cada resumo tem `id`, `conteudo` (Markdown), `entrada_truncada`, `criado_em` e `origens`, a lista
-de PDFs de origem com `arquivo_id` e `nome`, na ordem da seleção (um item no resumo simples,
-vários no integrado). O nome de cada PDF fica guardado no resumo: se um PDF for excluído, o
+Cada resumo tem `id`, `conteudo` (Markdown), `entrada_truncada`, `detalhamento`, `relacionados`,
+`modelo` (o Gemini usado), `tempo_geracao_s` (da extração ao fim da geração), `dentro_da_meta`
+(se ficou abaixo de `RESUMO_META_SEGUNDOS`), `criado_em` e `origens`, a lista de PDFs de origem
+com `arquivo_id` e `nome`, na ordem da seleção (um item no resumo simples, vários no integrado).
+Em resumos anteriores à escolha de modelo, `modelo`, `tempo_geracao_s` e `dentro_da_meta` vêm
+`null`. O nome de cada PDF fica guardado no resumo: se um PDF for excluído, o
 resumo continua disponível, com `arquivo_id` igual a `null` naquela origem.
 
 Exemplo de resumo integrado:
@@ -565,10 +650,32 @@ curl -b cookies.txt -X POST https://13.58.162.232/resumos/integrado   -H "Conten
 }
 ```
 
-O texto é extraído das primeiras 300 páginas, até 200 mil caracteres e por até 30 segundos
-(`RESUMO_MAX_PAGINAS`, `RESUMO_MAX_CARACTERES` e `RESUMO_EXTRACAO_MAX_SEGUNDOS`). Se o documento
-passar disso, só o início é resumido e `entrada_truncada` vem `true`. No resumo integrado, os
-limites de caracteres e de tempo valem para a seleção inteira (até 10 PDFs, `RESUMO_MAX_ARQUIVOS`):
+#### Documentos longos: três estratégias
+
+A estratégia é escolhida **a cada pedido de resumo**, depois da extração do texto, pelo total de
+caracteres da seleção (`_gerar_conteudo` em `app/rotas_resumos.py` e
+`app/estrategia_resumo.py`). O upload não decide nada: só grava o PDF.
+
+| Faixa | Estratégia | Chamadas ao modelo | `entrada_truncada` |
+|---|---|---|---|
+| Até 200 mil caracteres (`RESUMO_MAX_CARACTERES`) | **Chamada direta**: o texto inteiro em um prompt | 1 | `false` |
+| De 200 mil a 600 mil (`RESUMO_MAX_CARACTERES_EXTRACAO`), em até 4 blocos | **Map-Reduce paralelo**: o texto é dividido em blocos de até 150 mil caracteres, respeitando páginas e documentos; cada bloco vira uma ficha factual (até 1.024 tokens, 25 s por tentativa) e uma chamada final (Reduce) junta as fichas no resumo | 2 a 4 em paralelo + 1 | `false` |
+| Acima de 600 mil, PDF cortado na extração (300 páginas ou 30 s), mais de 4 blocos ou falha temporária no Map (fila cheia, `429`, `503`, `504`, bloco lento) | **Janela Estrutural**: dentro de 200 mil caracteres, 45% do início, 10% de trechos das seções intermediárias e 45% das últimas páginas (50% e 50% sem seções reconhecíveis) | 1 | `true` |
+
+Por que 200 mil: é o maior tamanho que, numa chamada única, ficou dentro da meta de 30 s (veja
+[Tempo de resposta](#tempo-de-resposta-seção-7-do-enunciado-menos-de-30-segundos)). O Map-Reduce
+cobre documentos maiores mantendo cada chamada abaixo desse tamanho, com no máximo 4 chamadas
+simultâneas ao Gemini (`LLM_CHAMADAS_SIMULTANEAS`). Com `RESUMO_MAP_REDUCE_ATIVO=false`, tudo
+acima de 200 mil vai direto para a Janela Estrutural.
+
+Na Janela, o prompt diz ao modelo quais partes foram omitidas, e o resumo avisa que é parcial. O
+dashboard e o PDF do resumo mostram o aviso "Resumo parcial". Se a extração parou pelo tempo, as
+últimas páginas não foram lidas e a janela tem só o início.
+
+O texto é extraído das primeiras 300 páginas, até 600 mil caracteres e por até 30 segundos
+(`RESUMO_MAX_PAGINAS`, `RESUMO_MAX_CARACTERES_EXTRACAO` e `RESUMO_EXTRACAO_MAX_SEGUNDOS`). No
+resumo integrado, os limites de caracteres e de tempo valem para a seleção inteira (até 10 PDFs,
+`RESUMO_MAX_ARQUIVOS`):
 os PDFs são lidos um de cada vez, do menor para o maior, e cada um recebe uma parte igual do
 tempo que sobrou, com um piso de 2 segundos para um PDF lento não fazer o seguinte falhar. Os
 textos curtos entram inteiros e o restante do limite de caracteres é dividido igualmente entre
@@ -595,6 +702,11 @@ O limite de caracteres era de 400 mil e caiu para 200 mil por causa dessa mediç
 modelo levou de 24 a 47 s, acima da meta. Até 200 mil, levou de 5 a 12 s na maioria das vezes,
 com casos isolados de 15,7 e 19,5 s. O tempo do Gemini varia bastante com a demanda do serviço no
 momento.
+
+Essas medições são anteriores ao Map-Reduce: os casos "cortados em 200 mil" hoje seriam resumidos
+por Map-Reduce (até 600 mil) ou pela Janela Estrutural (acima disso). O tempo do Map-Reduce ainda
+não foi medido com o Gemini real. Cada resposta traz `tempo_geracao_s` e `dentro_da_meta`, que
+mostram o tempo de cada resumo gerado.
 
 A extração roda fora do event loop, com no máximo duas ao mesmo tempo
 (`EXTRACAO_PDF_SIMULTANEAS`). As demais esperam na fila por até 30 segundos

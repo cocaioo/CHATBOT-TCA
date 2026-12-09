@@ -63,7 +63,7 @@ class Resumo(Base):
         ForeignKey("usuarios.id", ondelete="CASCADE"), index=True
     )
     conteudo: Mapped[str] = mapped_column(Text)
-    # Verdadeiro se só o início do texto extraído coube no limite enviado ao modelo
+    # Verdadeiro se o texto não coube inteiro no limite e foi para a Janela Estrutural (só parte resumida)
     entrada_truncada: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     # Nível de detalhamento pedido: "breve", "padrao" ou "detalhado"
     detalhamento: Mapped[str] = mapped_column(String(10), default="padrao", server_default="padrao")
