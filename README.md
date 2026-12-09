@@ -207,7 +207,16 @@ O Gemini pode "pensar" antes de responder, o que atrasa a resposta.
 Por padrão a aplicação desliga esse modo (`LLM_ORCAMENTO_RACIOCINIO=0`). Para deixar o modelo
 decidir quanto pensar, use `-1`.
 
-### 4.4 Modelo simulado (testes)
+### 4.4 Prompts
+
+Todos os textos fixos enviados ao modelo ficam em [`app/prompts.py`](app/prompts.py): as
+instruções de sistema do resumo de um PDF e do integrado (documentos independentes ou
+relacionados), as regras comuns, os prompts do Map-Reduce, as instruções dos níveis de
+detalhamento e o que cada tipo de documento precisa trazer. A parte variável (nome do PDF,
+avisos de corte, faixa de palavras e o texto extraído) é montada em `app/rotas_resumos.py`.
+Depois de editar um prompt, reinicie a aplicação.
+
+### 4.5 Modelo simulado (testes)
 
 ```ini
 LLM_PROVEDOR=falso

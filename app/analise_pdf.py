@@ -12,6 +12,8 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
+from .prompts import ORIENTACAO_POR_TIPO
+
 # Proporção mínima das letras do texto que formam palavras (2 letras ou mais). Medido em
 # 07/12/2026: texto normal, de relatórios a sentenças e acórdãos, fica acima de 0,97; listas
 # curtas como "a) b) c)" ficam perto de 0,6; o PDF do STF com fontes sem mapeamento, em 0,03.
@@ -46,46 +48,6 @@ _TIPOS = (
     ("ata de reunião", r"\bata\b", r"\breuniao\b"),
     ("lei ou norma", r"\b(lei|decreto|resolucao|portaria) n", r"\bart\. ?1"),
 )
-
-# O que um bom resumo de cada tipo precisa trazer. Texto da aplicação (nunca do documento).
-_ORIENTACAO = {
-    "acórdão": (
-        "o número do processo e o órgão julgador, as partes e seus papéis (apelante e apelado, ou "
-        "equivalentes), o que decidiu a instância "
-        "anterior, o que o tribunal decidiu e o que mudou, os principais fundamentos (incluindo os "
-        "artigos de lei citados no texto), os valores fixados, custas e honorários, e quem "
-        "participou do julgamento"
-    ),
-    "sentença": (
-        "o número do processo e o juízo, as partes e seus papéis (autor e réu), o que foi pedido, "
-        "as teses da defesa e se foram acolhidas, a decisão sobre cada pedido "
-        "(procedente, improcedente ou em parte), os valores concedidos separados dos valores "
-        "pedidos, os principais fundamentos (incluindo os artigos de lei citados no texto), "
-        "correção, juros, custas e honorários"
-    ),
-    "decisão judicial": (
-        "o número do processo e o juízo, as partes e seus papéis, o que foi requerido, o que foi "
-        "decidido e por quê, prazos e "
-        "providências determinadas"
-    ),
-    "termo aditivo de contrato": (
-        "as partes, o contrato alterado, cada cláusula que muda (o valor antigo e o novo exatamente "
-        "como escritos nos documentos, sem calcular a diferença), o que permanece igual e a partir "
-        "de quando vale"
-    ),
-    "contrato": (
-        "as partes, o objeto, o prazo, os valores e a forma de pagamento, o reajuste, as "
-        "garantias, as multas, as condições de rescisão e as principais obrigações de cada parte"
-    ),
-    "ata de reunião": (
-        "quem participou e quem presidiu, cada deliberação e seu resultado, os valores, os "
-        "responsáveis e os prazos"
-    ),
-    "lei ou norma": (
-        "o objetivo da norma, a quem se aplica, as principais regras, obrigações e proibições, "
-        "as sanções e os prazos de vigência"
-    ),
-}
 
 
 def _normalizar(texto: str) -> str:
@@ -170,7 +132,7 @@ class Analise:
 
     @property
     def orientacao(self) -> str | None:
-        return _ORIENTACAO.get(self.tipo) if self.tipo else None
+        return ORIENTACAO_POR_TIPO.get(self.tipo) if self.tipo else None
 
     def descricao(self) -> str:
         """Linhas para o bloco do documento no prompt. Os títulos vêm do próprio documento:
