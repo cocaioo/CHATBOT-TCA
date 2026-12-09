@@ -52,6 +52,7 @@ from .pdf_resumo import gerar_pdf, no_fuso
 from .prompts import (
     INSTRUCAO_BREVE,
     INSTRUCAO_DETALHADO,
+    INSTRUCAO_TABELAS,
     PROMPT_INTEGRADO,
     PROMPT_INTEGRADO_RELACIONADOS,
     PROMPT_RESUMO,
@@ -409,10 +410,13 @@ def _orientacao(analises: list[Analise], detalhamento: Detalhamento = "padrao") 
     linhas = [
         f"Escreva um resumo de {minimo} a {maximo} palavras, proporcional à extensão do material, "
         f"{cobertura}. A análise prévia no "
-        "início de cada documento indica o tipo provável, o tamanho e as seções encontradas."
+        "início de cada documento indica o tipo provável, o tamanho e as seções encontradas e, "
+        "quando houver, o período, os valores citados e a presença de tabelas."
     ]
     if instrucao := NIVEIS_DETALHAMENTO[detalhamento].instrucao:
         linhas.append(instrucao)
+    if any(a.tem_tabelas for a in analises):
+        linhas.append(INSTRUCAO_TABELAS)
     tipos = {a.tipo: a.orientacao for a in analises if a.orientacao}
     for tipo, orientacao in tipos.items():
         linhas.append(f"Em {tipo}, traga: {orientacao}{ressalva}.")

@@ -58,9 +58,9 @@ PROMPT_INTEGRADO_RELACIONADOS = (
     "os documentos dizem, com os valores e percentuais principais, as datas e prazos, e quem é "
     "responsável por cada decisão ou medida (nome e cargo, quando o documento informar).\n"
     "3. A evolução e as relações entre os documentos: como os números, as situações e as "
-    "decisões mudam de um para outro (em ordem cronológica quando os documentos trouxerem datas; "
-    "senão, na ordem recebida), o que se repete, o que um complementa ou altera no outro, e as "
-    "contradições.\n"
+    "decisões mudam de um para outro (em ordem cronológica, pelo período indicado na análise "
+    "prévia ou pelas datas dos documentos, quando houver; senão, na ordem recebida), o que se "
+    "repete, o que um complementa ou altera no outro, e as contradições.\n"
     "4. O quadro geral que os documentos mostram juntos e os pontos de atenção que eles próprios "
     "apontam, sem acrescentar recomendações suas.\n"
     "Indique sempre de qual documento vem cada informação no formato \"Documento N\". Ao comparar "
@@ -91,6 +91,12 @@ INSTRUCAO_BREVE = (
 INSTRUCAO_DETALHADO = (
     "Seja detalhado: traga todos os fatos, valores, datas, responsáveis e fundamentos "
     "relevantes, parte por parte, sem deixar de fora nenhuma seção do material."
+)
+
+# Entra na orientação quando a pré-análise encontra linhas com aparência de tabela.
+INSTRUCAO_TABELAS = (
+    "Há tabelas no material: sintetize os números principais e as conclusões que elas mostram, "
+    "em vez de copiar as tabelas linha a linha."
 )
 
 # --- Documentos longos: Map-Reduce ---
@@ -162,5 +168,31 @@ ORIENTACAO_POR_TIPO = {
     "lei ou norma": (
         "o objetivo da norma, a quem se aplica, as principais regras, obrigações e proibições, "
         "as sanções e os prazos de vigência"
+    ),
+    "edital": (
+        "o órgão ou a entidade responsável, o número e a modalidade, o objeto ou a finalidade, os "
+        "valores (estimados, de vagas, de bolsas ou de taxas), os requisitos de participação e de "
+        "habilitação, as datas e os prazos de cada etapa, o critério de julgamento ou de seleção e "
+        "as penalidades"
+    ),
+    "proposta comercial": (
+        "quem propõe e para quem, o objeto, os valores e as condições de pagamento, os prazos de "
+        "entrega ou de execução, a validade da proposta, as garantias e o que está incluído e "
+        "excluído"
+    ),
+    "artigo acadêmico": (
+        "o problema e o objetivo, o método, os principais resultados com os números, as "
+        "conclusões, as limitações apontadas pelos autores e os autores e instituições"
+    ),
+    "relatório financeiro ou de vendas": (
+        "o período coberto, os resultados (faturamento ou receita, custos e despesas, lucro ou "
+        "margem, volume vendido), as variações e comparações que o próprio relatório apresenta, "
+        "as metas e se foram atingidas, os destaques e problemas, e as ações previstas com os "
+        "responsáveis"
+    ),
+    "relatório técnico ou gerencial": (
+        "o objetivo e o escopo, o período ou a situação analisada, a metodologia ou os critérios, "
+        "os achados com os números, os problemas e riscos, e as conclusões e recomendações com "
+        "responsáveis e prazos"
     ),
 }

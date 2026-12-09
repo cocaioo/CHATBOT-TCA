@@ -136,6 +136,52 @@ def test_janela_estrutural_sem_secoes_redistribui_50_50_para_documento_generico(
     assert "[Trechos de seções intermediárias]" not in janela.texto
 
 
+def test_janela_estrutural_ancora_titulos_de_relatorio_nao_juridico():
+    paginas = []
+    for i in range(1, 21):
+        if i == 1:
+            txt = "RELATORIO ANUAL DA REDE DE LOJAS\nAbertura com o faturamento de R$ 10 milhoes. " + ("a " * 60)
+        elif i == 8:
+            txt = "Texto anterior da pagina.\n3. Resultados por regiao\nO Nordeste cresceu 8%. " + ("b " * 60)
+        elif i == 12:
+            txt = "Texto anterior da pagina.\nRISCOS E PENDENCIAS\nA inadimplencia subiu. " + ("d " * 60)
+        elif i == 20:
+            txt = "Fechamento do ano com a meta aprovada para 2027. " + ("c " * 60)
+        else:
+            txt = f"Pagina {i} com texto intermediario comum de preenchimento. " + ("palavra " * 200)
+        paginas.append((i, txt))
+    extraido = TextoExtraido(
+        texto="\n\n".join(t for _, t in paginas), truncado=False, paginas=20, paginas_texto=paginas
+    )
+    janela = montar_janela_estrutural(extraido, limite=8_000)
+    assert len(janela.texto) <= 8_000
+    assert "[Trechos de seções intermediárias]" in janela.texto
+    assert "[Pág. 8] 3. Resultados por regiao" in janela.texto
+    assert "[Pág. 12] RISCOS E PENDENCIAS" in janela.texto
+
+
+def test_janela_estrutural_de_sentenca_nao_ancora_nomes_em_maiusculas():
+    paginas = []
+    for i in range(1, 21):
+        if i == 1:
+            txt = "SENTENÇA\nI - RELATÓRIO\nTrata-se de ação de cobrança. " + ("a " * 60)
+        elif i == 8:
+            txt = "Depoimento da testemunha.\nJOSE DOS SANTOS\nAfirmou que viu o acidente. " + ("b " * 60)
+        elif i == 12:
+            txt = "Texto anterior da pagina.\nII - FUNDAMENTAÇÃO\nO pedido procede. " + ("d " * 60)
+        elif i == 20:
+            txt = "III - DISPOSITIVO\nJULGO PROCEDENTE o pedido. " + ("c " * 60)
+        else:
+            txt = f"Pagina {i} com texto intermediario comum de preenchimento. " + ("palavra " * 200)
+        paginas.append((i, txt))
+    extraido = TextoExtraido(
+        texto="\n\n".join(t for _, t in paginas), truncado=False, paginas=20, paginas_texto=paginas
+    )
+    janela = montar_janela_estrutural(extraido, limite=8_000)
+    assert "[Pág. 12] II - FUNDAMENTAÇÃO" in janela.texto
+    assert "[Pág. 8]" not in janela.texto
+
+
 def test_janela_estrutural_usa_paginas_finais_em_pdf_gigante():
     # Simula extração que parou na pág. 10 de 100 e leu a cauda (págs. 99 e 100)
     head = [(i, f"Pagina inicial {i} com texto suficiente para teste. " * 3) for i in range(1, 11)]

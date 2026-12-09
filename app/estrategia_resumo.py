@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 import anyio
 
-from .analise_pdf import Analise, _TITULO, analisar, secoes as extrair_secoes
+from .analise_pdf import Analise, analisar, secoes as extrair_secoes, titulos, usa_titulos_genericos
 from .config import config
 from .llm import ClienteLLM, Mensagens
 from .prompts import ADENDO_REDUCE, PROMPT_MAP
@@ -145,7 +145,7 @@ def _coletar_fim(
 
 
 def _coletar_ancoras(
-    paginas_meio: list[tuple[int, str]], orcamento: int
+    paginas_meio: list[tuple[int, str]], orcamento: int, genericos: bool
 ) -> list[tuple[int, str]]:
     if orcamento < 60 or not paginas_meio:
         return []
@@ -153,8 +153,7 @@ def _coletar_ancoras(
     vistas: set[str] = set()
     usado = 0
     for num, texto in paginas_meio:
-        for m in _TITULO.finditer(texto):
-            titulo = " ".join(m.group(1).split()).rstrip(" -–:")
+        for inicio, titulo in titulos(texto, genericos):
             chave = titulo.upper()
             if chave in vistas:
                 continue
@@ -164,7 +163,7 @@ def _coletar_ancoras(
             restante = orcamento - usado - sep - len(prefixo)
             if restante < max(len(titulo), 30):
                 return ancoras
-            trecho = texto[m.start() : m.start() + min(_TRECHO_ANCORA, restante)].strip()
+            trecho = texto[inicio : inicio + min(_TRECHO_ANCORA, restante)].strip()
             item = prefixo + trecho
             ancoras.append((num, item))
             usado += sep + len(item)
@@ -248,7 +247,9 @@ def montar_janela_estrutural(extraido, limite: int):
     prim_fim = fim_prov[0][0] if fim_prov else (extraido.paginas + 1)
 
     meio = [(num, txt) for num, txt in todas if ult_inicio < num < prim_fim]
-    ancoras = _coletar_ancoras(meio, orcamento_ancoras)
+    # O critério de título vem do texto inteiro: o meio de uma sentença pode ter um só título
+    # jurídico, e aí nomes em maiúsculas virariam âncoras.
+    ancoras = _coletar_ancoras(meio, orcamento_ancoras, usa_titulos_genericos(extraido.texto))
 
     if ancoras:
         inicio_sel = inicio_prov
@@ -459,7 +460,7 @@ def mensagens_map(bloco: BlocoMap, *, integrado: bool) -> Mensagens:
             if seg.pagina_inicio == seg.pagina_fim
             else f"Páginas {seg.pagina_inicio} a {seg.pagina_fim}"
         )
-        secoes_bloco = extrair_secoes(seg.texto)
+        secoes_bloco = extrair_secoes(seg.texto, seg.analise.titulos_genericos)
         meta = [
             "[Análise prévia feita pela aplicação]",
             f"Tipo provável: {seg.analise.tipo or 'não identificado'}",
